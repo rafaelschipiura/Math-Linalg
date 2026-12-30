@@ -2,6 +2,33 @@ use v6.d;
 
 unit module Math::Linalg::Types;
 
+=begin pod
+
+=head1 NAME
+
+Math::Linalg::Types - Explicit input/output subsets and tightly-typed shaped array constructors
+
+=head1 SYNOPSIS
+
+=begin code :lang<raku>
+
+use Math::Linalg::Types;
+
+my @v := pack-typed-vec([1, 2, 3]);         # Array[Int] of shape (3,)
+my @m := pack-typed-mat([[1.5, 2.0]], 1, 2); # Array[Rat] of shape (1, 2)
+say @v ~~ TypedVector;                       # True
+say @m ~~ TypedMatrix;                       # True
+
+=end code
+
+=head1 DESCRIPTION
+
+C<Math::Linalg::Types> defines the explicit Raku C<subset> constraints used across C<Math::Linalg>'s multi-dispatch signatures and return contracts, together with scalar-lattice inference and shaped array allocation helpers so vector and matrix outputs always carry their tightest concrete element type (C<Int>, C<Rat>, C<FatRat>, C<Complex>, C<num64>, C<num32>, C<int64>, C<Allomorph>, C<Enumeration>, or C<AlgebraicScalar>) rather than untyped C<Array[Mu]>.
+
+=head1 SUBSETS AND HELPERS
+
+=end pod
+
 use NativeCall;
 use Math::Linalg::Buffer;
 
@@ -86,6 +113,11 @@ subset TypedMatrix is export of Any:D where {
     || ($_ ~~ Array && !(.of === Mu) && !(.of === Any) && .shape.elems == 2 && !(.shape[0] ~~ Whatever))
     || $_ ~~ MatrixBuffer:D
     || $_ ~~ ContiguousMat2D
+};
+
+#| Tightly-typed 1D vector or 2D matrix return contract for rank-polymorphicSeq dispatchers.
+subset TypedResult is export of Any:D where {
+    $_ ~~ TypedVector || $_ ~~ TypedMatrix
 };
 
 # --- Tight Output Type Inference & Shaped Packing Helpers ---
@@ -182,3 +214,17 @@ sub pack-typed-mat(@rows, int $r, int $c, Mu :$proto = Mu, Mu :$alg-role = Mu, M
     }
     $out
 }
+
+=begin pod
+
+=head1 AUTHOR
+
+Rafael Alisson Schipiura <rafaelschipiura@gmail.com>
+
+=head1 COPYRIGHT AND LICENSE
+
+Copyright 2026 Rafael Alisson Schipiura
+
+This library is free software; you can redistribute it and/or modify it under the Artistic License 2.0.
+
+=end pod

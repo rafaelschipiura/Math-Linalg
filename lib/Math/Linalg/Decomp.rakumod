@@ -2,6 +2,37 @@ use v6.d;
 
 unit module Math::Linalg::Decomp;
 
+=begin pod
+
+=head1 NAME
+
+Math::Linalg::Decomp - Reusable typed matrix factorizations (LU, Cholesky, QR, SVD, Eigen)
+
+=head1 SYNOPSIS
+
+=begin code :lang<raku>
+
+use Math::Linalg;
+
+my $lu = lu([[2, 1], [1, 2]]);
+my ($P, $L, $U) = $lu;              # Positional destructuring
+my @x1 := $lu.solve([1, 0]);        # O(n^2) forward/back substitution
+my @x2 := solve($lu, [3, 3]);       # Polymorphic solve(Factorization:D, ...)
+
+my $sv = svd([[1e0, 2e0], [3e0, 4e0], [5e0, 6e0]]);
+say ($sv.rank, $sv.cond);
+my @lsq := $sv.solve([1e0, 2e0, 3e0]);
+
+=end code
+
+=head1 DESCRIPTION
+
+C<Math::Linalg::Decomp> provides typed factorization objects returned by C<lu>, C<cholesky>, C<qr>, C<svd>, and C<eigh>. Every factorization class composes C<Factorization>, C<Positional>, and C<Iterable> (plus C<.Capture> for C<:=> binding), allowing callers to either destructure factors positionally or reuse the factorization object for $O(n^2)$ linear and least-squares solves, determinants, inverses, numerical rank, and condition numbers without re-factoring.
+
+=head1 CLASSES
+
+=end pod
+
 use NativeCall;
 use Math::Linalg::Buffer;
 use Math::Linalg::Exact;
@@ -41,16 +72,23 @@ sub wrap-fact-mat(@rows, int $r, int $c, Mu $b-proto, Mu $m-proto --> TypedMatri
 
 #| Reusable LU factorization P * A = L * U supporting Positional destructuring ($P, $L, $U) and O(n^2) .solve.
 class LU does Factorization does Positional does Iterable is export {
+    #| Unit lower-triangular factor L of shape (n, n).
     has TypedMatrix $.L is required;
+    #| Upper-triangular factor U of shape (n, n).
     has TypedMatrix $.U is required;
+    #| 0-based row permutation vector p where row i of P * A is row p[i] of A.
     has Int @.pivots is required;
+    #| Number of row transpositions performed during partial pivoting (determines sign (-1)**swaps).
     has Int:D $.swaps = 0;
 
+    #| Matrix dimensions (n, n) of the factored square matrix.
     method shape(--> List:D) { $!U.shape }
+    #| Number of positional factors (3: P, L, U).
     method elems(--> Int:D)  { 3 }
+    #| True for valid factor indices 0 (P), 1 (L), and 2 (U).
     method EXISTS-POS(Int:D $i --> Bool:D) { 0 <= $i <= 2 }
 
-    #| Materialize the permutation matrix P such that P * A = L * U (and A = P^T * L * U).
+    #| Materialize the permutation matrix P (Array[Int] of shape (n, n)) such that P * A = L * U.
     method P(--> TypedMatrix) {
         my int $n = @!pivots.elems;
         my @rows = (^$n).map(-> $i {
@@ -60,15 +98,19 @@ class LU does Factorization does Positional does Iterable is export {
         pack-typed-mat(@rows, $n, $n, :force-of(Int))
     }
 
-    method AT-POS(Int:D $i) {
+    #| Positional factor access: [0] -> P, [1] -> L, [2] -> U; out-of-range returns Failure(X::OutOfRange).
+    method AT-POS(Int:D $i --> Any) {
         return self.P if $i == 0;
         return $!L    if $i == 1;
         return $!U    if $i == 2;
         Failure.new(X::OutOfRange.new(:what<index>, :got($i), :range(0..2)))
     }
-    method iterator() { (self.P, $!L, $!U).iterator }
+    #| Iterate over (P, L, U) for list assignment my ($P, $L, $U) = $lu.
+    method iterator(--> Iterator:D) { (self.P, $!L, $!U).iterator }
+    #| Capture \(P, L, U) for signature binding my ($P, $L, $U) := $lu.
     method Capture(--> Capture:D) { \(self.P, $!L, $!U) }
 
+    #| Compute determinant (-1)**swaps * prod(diag(U)) in O(n) operations.
     method det(--> Numeric:D) {
         my int $n = @!pivots.elems;
         my $d = ($!swaps +& 1) ?? -1 !! 1;
@@ -80,7 +122,9 @@ class LU does Factorization does Positional does Iterable is export {
         $d
     }
 
-    proto method solve(|) {*}
+    #| Solve A * x = b or A * X = B in O(n^2 * nrhs) using forward and back substitution.
+    proto method solve($rhs --> TypedResult) {*}
+    #| Solve A * x = b for a 1D vector right-hand side b.
     multi method solve(VectorInput \b --> TypedVector) {
         my int $n = @!pivots.elems;
         my (@vb, $, $) := extract-exact-vec(b, 'solve');
@@ -92,6 +136,7 @@ class LU does Factorization does Positional does Iterable is export {
         my @X = lu-solve-columns(mat-to-rows($!L), mat-to-rows($!U), @!pivots, @vb.map({ [$_] }), $n, 1, 'solve');
         wrap-fact-vec(@X.map(*[0]), b, $!U)
     }
+    #| Solve A * X = B for a 2D matrix of multiple right-hand sides B.
     multi method solve(MatrixInput \B --> TypedMatrix) {
         my int $n = @!pivots.elems;
         my (@mb, int $bm, int $nrhs, $, $) := extract-exact-mat(B, 'solve');
@@ -104,6 +149,7 @@ class LU does Factorization does Positional does Iterable is export {
         wrap-fact-mat(@X, $n, $nrhs, B, $!U)
     }
 
+    #| Compute matrix inverse A^-1 from the precomputed LU factors.
     method inv(--> TypedMatrix) {
         my int $n = @!pivots.elems;
         my @I = (^$n).map(-> $i { [(^$n).map(-> $j { $i == $j ?? 1 !! 0 })] });
@@ -114,11 +160,16 @@ class LU does Factorization does Positional does Iterable is export {
 
 #| Reusable Cholesky factorization A = L * L^H acting both as lower-triangular matrix L and O(n^2) Factorization.
 class Cholesky does Factorization does Positional does Iterable is export {
+    #| Lower-triangular Cholesky factor L such that A = L * L^H.
     has TypedMatrix $.L is required;
 
+    #| Matrix dimensions (n, n) of L.
     method shape(--> List:D) { $!L.shape }
+    #| Scalar element type of L.
     method of(--> Mu)        { $!L.of }
+    #| Number of rows n in L.
     method elems(--> Int:D)  { $!L.shape[0].Int }
+    #| True when row index $i is within 0 ..^ n.
     method EXISTS-POS(Int:D $i --> Bool:D) { 0 <= $i < self.elems }
 
     #| Conjugate-transpose upper-triangular factor U = L^H.
@@ -126,13 +177,18 @@ class Cholesky does Factorization does Positional does Iterable is export {
         exact-transpose($!L, :conj)
     }
 
-    multi method AT-POS(Int:D $i) {
+    #| Index into the lower-triangular factor L by row ($i) or element ($i, $j).
+    proto method AT-POS(Int:D $i, | --> Any:D) {*}
+    #| Return row $i of L as an Array.
+    multi method AT-POS(Int:D $i --> Array:D) {
         my int $c = $!L.shape[1].Int;
         [(^$c).map(-> $j { $!L.AT-POS($i, $j) })]
     }
-    multi method AT-POS(Int:D $i, Int:D $j) { $!L.AT-POS($i, $j) }
+    #| Return scalar element L[$i; $j].
+    multi method AT-POS(Int:D $i, Int:D $j --> Numeric:D) { $!L.AT-POS($i, $j) }
 
-    method iterator() {
+    #| Iterate over elements of L in row-major order.
+    method iterator(--> Iterator:D) {
         my ($r, $c) = $!L.shape;
         gather {
             for ^$r -> $i {
@@ -141,6 +197,7 @@ class Cholesky does Factorization does Positional does Iterable is export {
         }.iterator
     }
 
+    #| Compute positive real determinant det(A) = prod(Re(diag(L)))^2 in O(n) operations.
     method det(--> Real:D) {
         my int $n = $!L.shape[0].Int;
         my num64 $prod = 1e0;
@@ -152,7 +209,6 @@ class Cholesky does Factorization does Positional does Iterable is export {
 
     method !solve-cols(@B, int $n, int $nrhs) {
         my @Lrows = mat-to-rows($!L);
-        # Forward: L * Y = B
         my @Y = (^$n).map({ [0 xx $nrhs] });
         loop (my int $i = 0; $i < $n; $i = $i + 1) {
             my $lii = @Lrows[$i][$i];
@@ -164,7 +220,6 @@ class Cholesky does Factorization does Positional does Iterable is export {
                 @Y[$i][$jr] = $s / $lii;
             }
         }
-        # Backward: L^H * X = Y
         my @X = (^$n).map({ [0 xx $nrhs] });
         loop (my int $r = $n - 1; $r >= 0; $r = $r - 1) {
             my $lrr = s-conj(@Lrows[$r][$r]);
@@ -179,7 +234,9 @@ class Cholesky does Factorization does Positional does Iterable is export {
         @X
     }
 
-    proto method solve(|) {*}
+    #| Solve SPD/HPD system (L * L^H) * X = B in O(n^2 * nrhs) via triangular sweeps.
+    proto method solve($rhs --> TypedResult) {*}
+    #| Solve (L * L^H) * x = b for a 1D vector right-hand side b.
     multi method solve(VectorInput \b --> TypedVector) {
         my int $n = $!L.shape[0].Int;
         my (@vb, $, $) := extract-exact-vec(b, 'solve');
@@ -191,6 +248,7 @@ class Cholesky does Factorization does Positional does Iterable is export {
         my @X = self!solve-cols(@vb.map({ [$_.Numeric ~~ Complex ?? $_.Complex !! $_.Num] }), $n, 1);
         wrap-fact-vec(@X.map(*[0]), b, $!L)
     }
+    #| Solve (L * L^H) * X = B for a 2D matrix of multiple right-hand sides B.
     multi method solve(MatrixInput \B --> TypedMatrix) {
         my int $n = $!L.shape[0].Int;
         my (@mb, int $bm, int $nrhs, $, $) := extract-exact-mat(B, 'solve');
@@ -204,6 +262,7 @@ class Cholesky does Factorization does Positional does Iterable is export {
         wrap-fact-mat(@X, $n, $nrhs, B, $!L)
     }
 
+    #| Compute inverse A^-1 = (L * L^H)^-1 from the Cholesky factor L.
     method inv(--> TypedMatrix) {
         my int $n = $!L.shape[0].Int;
         my @I = (^$n).map(-> $i { [(^$n).map(-> $j { $i == $j ?? 1e0 !! 0e0 })] });
@@ -214,22 +273,29 @@ class Cholesky does Factorization does Positional does Iterable is export {
 
 #| Reduced QR factorization A = Q * R supporting Positional/Capture destructuring ($Q, $R) and least-squares .solve.
 class QR does Factorization does Positional does Iterable is export {
+    #| Orthonormal / unitary factor Q of shape (m, k) where k = min(m, n).
     has TypedMatrix $.Q is required;
+    #| Upper-triangular / trapezoidal factor R of shape (k, n).
     has TypedMatrix $.R is required;
 
+    #| Original matrix dimensions (m, n).
     method shape(--> List:D) { ($!Q.shape[0], $!R.shape[1]) }
+    #| Number of positional factors (2: Q, R).
     method elems(--> Int:D)  { 2 }
+    #| True for valid factor indices 0 (Q) and 1 (R).
     method EXISTS-POS(Int:D $i --> Bool:D) { 0 <= $i <= 1 }
-    method AT-POS(Int:D $i) {
+    #| Positional factor access: [0] -> Q, [1] -> R; out-of-range returns Failure(X::OutOfRange).
+    method AT-POS(Int:D $i --> Any) {
         return $!Q if $i == 0;
         return $!R if $i == 1;
         Failure.new(X::OutOfRange.new(:what<index>, :got($i), :range(0..1)))
     }
-    method iterator() { ($!Q, $!R).iterator }
+    #| Iterate over (Q, R) for list assignment my ($Q, $R) = $qr.
+    method iterator(--> Iterator:D) { ($!Q, $!R).iterator }
+    #| Capture \(Q, R) for signature binding my ($Q, $R) := $qr.
     method Capture(--> Capture:D) { \($!Q, $!R) }
 
     method !solve-cols(@B, int $m, int $nrhs) {
-        my int $k = $!R.shape[0].Int;
         my int $n = $!R.shape[1].Int;
         X::Math::Linalg::DimensionMismatch.new(operation => 'QR.solve', expected => 'm >= n (tall or square)', got => "($m x $n)").throw
             if $m < $n;
@@ -243,7 +309,6 @@ class QR does Factorization does Positional does Iterable is export {
             }
             @Y.push(@ry);
         }
-        # Back-substitute R * X = Y
         my @X = (^$n).map({ [0e0 xx $nrhs] });
         loop (my int $i = $n - 1; $i >= 0; $i = $i - 1) {
             my $rii = $!R.AT-POS($i, $i);
@@ -260,7 +325,9 @@ class QR does Factorization does Positional does Iterable is export {
         @X
     }
 
-    proto method solve(|) {*}
+    #| Solve full-column-rank square or overdetermined least-squares problem min ||A * X - B||_2 via R * X = Q^H * B.
+    proto method solve($rhs --> TypedResult) {*}
+    #| Solve min ||A * x - b||_2 for a 1D vector right-hand side b (m >= n).
     multi method solve(VectorInput \b --> TypedVector) {
         my int $m = $!Q.shape[0].Int;
         my (@vb, $, $) := extract-exact-vec(b, 'QR.solve');
@@ -269,6 +336,7 @@ class QR does Factorization does Positional does Iterable is export {
         my @X = self!solve-cols(@vb.map({ [$_ ~~ Complex ?? $_.Complex !! $_.Num] }), $m, 1);
         wrap-fact-vec(@X.map(*[0]), b, $!Q)
     }
+    #| Solve min ||A * X - B||_F for a 2D matrix of multiple right-hand sides B (m >= n).
     multi method solve(MatrixInput \B --> TypedMatrix) {
         my int $m = $!Q.shape[0].Int;
         my int $n = $!R.shape[1].Int;
@@ -283,26 +351,35 @@ class QR does Factorization does Positional does Iterable is export {
 
 #| Thin Singular Value Decomposition A = U * diag(S) * Vt supporting ($U, $S, $Vt) destructuring, .solve, .rank, .cond.
 class SVD does Factorization does Positional does Iterable is export {
+    #| Left singular vectors U of shape (m, k) where k = min(m, n).
     has TypedMatrix $.U  is required;
+    #| Non-negative real singular values S of shape (k,) sorted in descending order.
     has TypedVector $.S  is required;
+    #| Conjugate-transposed right singular vectors V^H of shape (k, n).
     has TypedMatrix $.Vt is required;
 
+    #| Original matrix dimensions (m, n).
     method shape(--> List:D) { ($!U.shape[0], $!Vt.shape[1]) }
+    #| Number of positional factors (3: U, S, Vt).
     method elems(--> Int:D)  { 3 }
+    #| True for valid factor indices 0 (U), 1 (S), and 2 (Vt).
     method EXISTS-POS(Int:D $i --> Bool:D) { 0 <= $i <= 2 }
-    method AT-POS(Int:D $i) {
+    #| Positional factor access: [0] -> U, [1] -> S, [2] -> Vt; out-of-range returns Failure(X::OutOfRange).
+    method AT-POS(Int:D $i --> Any) {
         return $!U  if $i == 0;
         return $!S  if $i == 1;
         return $!Vt if $i == 2;
         Failure.new(X::OutOfRange.new(:what<index>, :got($i), :range(0..2)))
     }
-    method iterator() { ($!U, $!S, $!Vt).iterator }
+    #| Iterate over (U, S, Vt) for list assignment my ($U, $S, $Vt) = $svd.
+    method iterator(--> Iterator:D) { ($!U, $!S, $!Vt).iterator }
+    #| Capture \(U, S, Vt) for signature binding my ($U, $S, $Vt) := $svd.
     method Capture(--> Capture:D) { \($!U, $!S, $!Vt) }
 
-    #| Right singular vectors V = Vt^H.
+    #| Right singular vectors matrix V = Vt^H of shape (n, k).
     method V(--> TypedMatrix) { exact-transpose($!Vt, :conj) }
 
-    #| Numerical rank using threshold max(m, n) * S[0] * $rcond.
+    #| Numerical rank counting singular values exceeding max(m, n) * S[0] * $rcond.
     method rank(Real:D :$rcond = $*TOLERANCE --> Int:D) {
         my int $k = $!S.shape[0].Int;
         my num64 $smax = $!S.AT-POS(0).Num;
@@ -316,7 +393,7 @@ class SVD does Factorization does Positional does Iterable is export {
         $r
     }
 
-    #| 2-norm condition number S[0] / S[k-1] (Inf when singular).
+    #| Spectral 2-norm condition number S[0] / S[k-1] (Inf when numerically singular).
     method cond(--> Num:D) {
         my int $k = $!S.shape[0].Int;
         my num64 $smin = $!S.AT-POS($k - 1).Num;
@@ -328,7 +405,6 @@ class SVD does Factorization does Positional does Iterable is export {
         my int $n = $!Vt.shape[1].Int;
         my num64 $smax = $!S.AT-POS(0).Num;
         my num64 $cutoff = ($m max $n) * $smax * $rcond.Num;
-        # Y = diag(S^+) * U^H * B (k x nrhs)
         my @Y = (^$k).map(-> $i {
             my num64 $si = $!S.AT-POS($i).Num;
             if $si <= $cutoff {
@@ -357,7 +433,9 @@ class SVD does Factorization does Positional does Iterable is export {
         @X
     }
 
-    proto method solve(|) {*}
+    #| Compute minimum-norm pseudoinverse least-squares solution X = V * diag(S^+) * U^H * B (supports rank-deficient & wide matrices).
+    proto method solve($rhs, | --> TypedResult) {*}
+    #| Minimum-norm least-squares solution x = A^+ * b for 1D vector b, zeroing singular values <= max(m, n) * S[0] * $rcond.
     multi method solve(VectorInput \b, Real:D :$rcond = $*TOLERANCE --> TypedVector) {
         my int $m = $!U.shape[0].Int;
         my (@vb, $, $) := extract-exact-vec(b, 'SVD.solve');
@@ -366,6 +444,7 @@ class SVD does Factorization does Positional does Iterable is export {
         my @X = self!solve-cols(@vb.map({ [$_ ~~ Complex ?? $_.Complex !! $_.Num] }), $m, 1, $rcond);
         wrap-fact-vec(@X.map(*[0]), b, $!U)
     }
+    #| Minimum-norm least-squares solution X = A^+ * B for 2D matrix B, zeroing singular values <= max(m, n) * S[0] * $rcond.
     multi method solve(MatrixInput \B, Real:D :$rcond = $*TOLERANCE --> TypedMatrix) {
         my int $m = $!U.shape[0].Int;
         my int $n = $!Vt.shape[1].Int;
@@ -380,20 +459,29 @@ class SVD does Factorization does Positional does Iterable is export {
 
 #| Hermitian / Symmetric eigendecomposition A = V * diag(values) * V^H supporting ($values, $vectors) destructuring.
 class Eigen does Factorization does Positional does Iterable is export {
+    #| Real eigenvalues of shape (n,) sorted in ascending order.
     has TypedVector $.values  is required;
+    #| Orthonormal / unitary matrix V of column eigenvectors of shape (n, n).
     has TypedMatrix $.vectors is required;
 
+    #| Matrix dimensions (n, n).
     method shape(--> List:D) { $!vectors.shape }
+    #| Number of positional factors (2: values, vectors).
     method elems(--> Int:D)  { 2 }
+    #| True for valid factor indices 0 (values) and 1 (vectors).
     method EXISTS-POS(Int:D $i --> Bool:D) { 0 <= $i <= 1 }
-    method AT-POS(Int:D $i) {
+    #| Positional factor access: [0] -> values, [1] -> vectors; out-of-range returns Failure(X::OutOfRange).
+    method AT-POS(Int:D $i --> Any) {
         return $!values  if $i == 0;
         return $!vectors if $i == 1;
         Failure.new(X::OutOfRange.new(:what<index>, :got($i), :range(0..1)))
     }
-    method iterator() { ($!values, $!vectors).iterator }
+    #| Iterate over (values, vectors) for list assignment my ($w, $V) = $eig.
+    method iterator(--> Iterator:D) { ($!values, $!vectors).iterator }
+    #| Capture \(values, vectors) for signature binding my ($w, $V) := $eig.
     method Capture(--> Capture:D) { \($!values, $!vectors) }
 
+    #| Compute determinant prod(values) in O(n) operations.
     method det(--> Num:D) {
         my int $n = $!values.shape[0].Int;
         my num64 $p = 1e0;
@@ -429,7 +517,9 @@ class Eigen does Factorization does Positional does Iterable is export {
         @X
     }
 
-    proto method solve(|) {*}
+    #| Solve spectral system A * X = B via V * diag(1 / values) * V^H * B in O(n^2 * nrhs).
+    proto method solve($rhs --> TypedResult) {*}
+    #| Solve A * x = b for a 1D vector right-hand side b using spectral decomposition.
     multi method solve(VectorInput \b --> TypedVector) {
         my int $n = $!values.shape[0].Int;
         my (@vb, $, $) := extract-exact-vec(b, 'Eigen.solve');
@@ -438,9 +528,10 @@ class Eigen does Factorization does Positional does Iterable is export {
         my @X = self!solve-cols(@vb.map({ [$_ ~~ Complex ?? $_.Complex !! $_.Num] }), $n, 1);
         wrap-fact-vec(@X.map(*[0]), b, $!vectors)
     }
+    #| Solve A * X = B for a 2D matrix of multiple right-hand sides B using spectral decomposition.
     multi method solve(MatrixInput \B --> TypedMatrix) {
         my int $n = $!values.shape[0].Int;
-        my (@mb, int $bm, int $nrhs, $, $) := extract-exact-mat(B, 'Eigen.solve');
+        my (@mb, int $bm, int $nrhs, $, $) := extract-exact-mat(B, 'solve');
         X::Math::Linalg::DimensionMismatch.new(operation => 'Eigen.solve', expected => "$n rows", got => "$bm rows").throw
             if $bm != $n;
         my @Bnum = @mb.map(-> @rw { [@rw.map({ $_ ~~ Complex ?? $_.Complex !! $_.Num })] });
@@ -448,3 +539,17 @@ class Eigen does Factorization does Positional does Iterable is export {
         wrap-fact-mat(@X, $n, $nrhs, B, $!vectors)
     }
 }
+
+=begin pod
+
+=head1 AUTHOR
+
+Rafael Alisson Schipiura <rafaelschipiura@gmail.com>
+
+=head1 COPYRIGHT AND LICENSE
+
+Copyright 2026 Rafael Alisson Schipiura
+
+This library is free software; you can redistribute it and/or modify it under the Artistic License 2.0.
+
+=end pod

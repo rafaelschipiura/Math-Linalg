@@ -2,6 +2,31 @@ use v6.d;
 
 unit module Math::Linalg::Exact;
 
+=begin pod
+
+=head1 NAME
+
+Math::Linalg::Exact - Exact Raku-native rational, integer, complex, and algebraic linear algebra kernels
+
+=head1 SYNOPSIS
+
+=begin code :lang<raku>
+
+use Math::Linalg::Exact;
+
+say exact-det([[1, 2], [3, 4]]);           # -2 (exact Int via Bareiss fraction-free elimination)
+my @x := exact-solve-vec([[2, 1], [1, 2]], [1, 0]); # Array[Rat] shape (2,) -> [<2/3>, <-1/3>]
+
+=end code
+
+=head1 DESCRIPTION
+
+C<Math::Linalg::Exact> implements Raku's exact-first linear algebra path, preserving unbounded C<Int>, exact C<Rat> / C<FatRat> (honoring C<$*RAT-OVERFLOW>), C<Complex>, C<Allomorph>s, numeric C<Enumeration>s, and custom C<AlgebraicScalar> types (such as symbolic expressions or forward-mode dual numbers) without premature IEEE-754 C<num64> narrowing. Integer determinants use the fraction-free Bareiss algorithm; general linear systems, inverses, and LU factorizations use partial-pivoting Gaussian elimination over Raku's native scalar tower.
+
+=head1 ROLES AND ROUTINES
+
+=end pod
+
 use Math::Linalg::Buffer;
 use Math::Linalg::Exception;
 use Math::Linalg::Types;
@@ -9,37 +34,45 @@ use Math::Linalg::Types;
 #| Extensible algebraic scalar protocol allowing downstream non-core types (such as Math::Symbolic
 #| expressions or Autograd Dual numbers) to flow through exact linear algebra without circular imports.
 role AlgebraicScalar does Numeric is export { # UNCOVERABLE
-    method alg-coerce($val)        { ... } # UNCOVERABLE
-    method alg-add($other)         { ... } # UNCOVERABLE
-    method alg-sub($other)         { ... } # UNCOVERABLE
-    method alg-mul($other)         { ... } # UNCOVERABLE
-    method alg-div($other)         { ... } # UNCOVERABLE
-    method alg-neg()               { ... } # UNCOVERABLE
-    method alg-conj()              { self }
-    method alg-is-zero(--> Bool:D) { ... } # UNCOVERABLE
+    #| Lift a plain Raku Numeric scalar into this algebraic domain.
+    method alg-coerce($val --> AlgebraicScalar:D)        { ... } # UNCOVERABLE
+    #| Algebraic addition self + $other.
+    method alg-add($other --> AlgebraicScalar:D)         { ... } # UNCOVERABLE
+    #| Algebraic subtraction self - $other.
+    method alg-sub($other --> AlgebraicScalar:D)         { ... } # UNCOVERABLE
+    #| Algebraic multiplication self * $other.
+    method alg-mul($other --> AlgebraicScalar:D)         { ... } # UNCOVERABLE
+    #| Algebraic division self / $other.
+    method alg-div($other --> AlgebraicScalar:D)         { ... } # UNCOVERABLE
+    #| Algebraic unary negation -self.
+    method alg-neg(--> AlgebraicScalar:D)                { ... } # UNCOVERABLE
+    #| Algebraic complex/Hermitian conjugation (defaults to self for real algebraic domains).
+    method alg-conj(--> AlgebraicScalar:D)               { self }
+    #| True when this scalar is algebraically identically zero (used for pivot selection).
+    method alg-is-zero(--> Bool:D)                       { ... } # UNCOVERABLE
 }
 
 #| Internal exact scalar/container helper s-bin.
-sub s-bin(&alg-fn, &core-op, \a, \b) is export(:DEFAULT, :helpers) {
+sub s-bin(&alg-fn, &core-op, \a, \b --> Numeric:D) is export(:DEFAULT, :helpers) {
     a ~~ AlgebraicScalar
         ?? &alg-fn(a, b)
         !! (b ~~ AlgebraicScalar ?? &alg-fn(b.alg-coerce(a), b) !! &core-op(a, b))
 }
 #| Internal exact scalar/container helper s-add.
-sub s-add(\a, \b) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-add(y) }, &infix:<+>, a, b) }
+sub s-add(\a, \b --> Numeric:D) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-add(y) }, &infix:<+>, a, b) }
 #| Internal exact scalar/container helper s-sub.
-sub s-sub(\a, \b) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-sub(y) }, &infix:<->, a, b) }
+sub s-sub(\a, \b --> Numeric:D) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-sub(y) }, &infix:<->, a, b) }
 #| Internal exact scalar/container helper s-mul.
-sub s-mul(\a, \b) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-mul(y) }, &infix:<*>, a, b) }
+sub s-mul(\a, \b --> Numeric:D) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-mul(y) }, &infix:<*>, a, b) }
 #| Internal exact scalar/container helper s-div.
-sub s-div(\a, \b) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-div(y) }, &infix:</>, a, b) }
+sub s-div(\a, \b --> Numeric:D) is export(:DEFAULT, :helpers) { s-bin(-> \x, \y { x.alg-div(y) }, &infix:</>, a, b) }
 #| Internal exact scalar/container helper s-neg.
-sub s-neg(\a)     is export(:DEFAULT, :helpers) { a ~~ AlgebraicScalar ?? a.alg-neg  !! -a }
+sub s-neg(\a --> Numeric:D)     is export(:DEFAULT, :helpers) { a ~~ AlgebraicScalar ?? a.alg-neg  !! -a }
 #| Internal exact scalar/container helper s-conj.
-sub s-conj(\a)    is export(:DEFAULT, :helpers) { a ~~ AlgebraicScalar ?? a.alg-conj !! (a ~~ Complex ?? a.conj !! a) }
+sub s-conj(\a --> Numeric:D)    is export(:DEFAULT, :helpers) { a ~~ AlgebraicScalar ?? a.alg-conj !! (a ~~ Complex ?? a.conj !! a) }
 
 #| Validate and normalize a Raku scalar (narrowing Allomorphs/NumericEnumerations when $narrow is True).
-sub to-raku-scalar(Mu \val, Str:D $op, Bool :$narrow = True) is export(:DEFAULT, :helpers) {
+sub to-raku-scalar(Mu \val, Str:D $op, Bool :$narrow = True --> Any:D) is export(:DEFAULT, :helpers) {
     if !val.defined {
         X::Math::Linalg::InvalidArgument.new(
             operation => $op,
@@ -76,7 +109,7 @@ sub is-zero-pivot(Numeric:D $v --> Bool:D) is export(:DEFAULT, :helpers) {
 }
 
 #| Extract 1D vector preserving Raku scalar types: returns (@elems, Bool $all-int, $proto).
-sub extract-exact-vec(VectorInput \v, Str:D $op, Bool :$narrow = True) is export(:DEFAULT, :helpers) {
+sub extract-exact-vec(VectorInput \v, Str:D $op, Bool :$narrow = True --> List:D) is export(:DEFAULT, :helpers) {
     X::Math::Linalg::InvalidArgument.new(operation => $op, reason => 'Cannot operate on a lazy/infinite Iterable').throw
         if !(v ~~ VectorBuffer || v ~~ ContiguousBuffer) && v.is-lazy;
     my int $n = v ~~ VectorBuffer || v ~~ ContiguousBuffer ?? v.shape[0].Int !! v.elems;
@@ -97,7 +130,7 @@ sub extract-exact-vec(VectorInput \v, Str:D $op, Bool :$narrow = True) is export
 }
 
 #| Extract 2D matrix preserving Raku scalar types: returns (@rows, int $r, int $c, Bool $all-int, $proto).
-sub extract-exact-mat(MatrixInput \m, Str:D $op, Bool :$narrow = True) is export(:DEFAULT, :helpers) {
+sub extract-exact-mat(MatrixInput \m, Str:D $op, Bool :$narrow = True --> List:D) is export(:DEFAULT, :helpers) {
     my int $rows;
     my int $cols;
     my @mat;
@@ -263,7 +296,7 @@ sub exact-transpose(MatrixInput \A, Bool :$conj = False --> TypedMatrix) is expo
 }
 
 #| Exact/Algebraic partial-pivoting LU decomposition P * A = L * U.
-sub exact-lu-raw(@A-in, int $n) is export(:DEFAULT, :helpers) {
+sub exact-lu-raw(@A-in, int $n --> List:D) is export(:DEFAULT, :helpers) {
     my @U = @A-in.map({ [ |$_ ] });
     my @L = (^$n).map(-> $i { [(^$n).map(-> $j { $i == $j ?? 1 !! 0 })] });
     my Int @perm = ^$n;
@@ -314,7 +347,7 @@ sub exact-lu-raw(@A-in, int $n) is export(:DEFAULT, :helpers) {
 }
 
 #| Forward/back substitution on precomputed (@L, @U, @perm) across $nrhs right-hand-side columns.
-sub lu-solve-columns(@L, @U, @perm, @B-in, int $n, int $nrhs, Str:D $op) is export(:DEFAULT, :helpers) {
+sub lu-solve-columns(@L, @U, @perm, @B-in, int $n, int $nrhs, Str:D $op --> Array:D) is export(:DEFAULT, :helpers) {
     loop (my int $d = 0; $d < $n; $d = $d + 1) {
         X::Math::Linalg::Singular.new(operation => $op, info => $d + 1).throw
             if is-zero-pivot(@U[$d][$d]);
@@ -437,3 +470,17 @@ sub exact-inv(MatrixInput \A --> TypedMatrix) is export(:DEFAULT, :helpers) {
     my @X = lu-solve-columns(@L, @U, @perm, @I, $n, $n, 'inv');
     wrap-exact-mat(@X, $n, $n, $proto)
 }
+
+=begin pod
+
+=head1 AUTHOR
+
+Rafael Alisson Schipiura <rafaelschipiura@gmail.com>
+
+=head1 COPYRIGHT AND LICENSE
+
+Copyright 2026 Rafael Alisson Schipiura
+
+This library is free software; you can redistribute it and/or modify it under the Artistic License 2.0.
+
+=end pod

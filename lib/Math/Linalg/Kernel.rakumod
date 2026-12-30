@@ -2,6 +2,37 @@ use v6.d;
 
 unit module Math::Linalg::Kernel;
 
+=begin pod
+
+=head1 NAME
+
+Math::Linalg::Kernel - Pluggable OpenBLAS, Reference BLAS, LAPACK, and Pure-Raku kernels
+
+=head1 SYNOPSIS
+
+=begin code :lang<raku>
+
+use Math::Linalg::Kernel;
+
+say detect-backend.name; # 'openblas-lapack', 'blas-lapack', or 'pure-raku'
+say (has-openblas(), has-refblas(), has-lapack());
+
+=end code
+
+=head1 DESCRIPTION
+
+C<Math::Linalg::Kernel> defines the C<Backend> role and three concrete execution backends operating on column-major C<CArray[num64]> buffers (real C<num64> and interleaved double-complex C<(re, im)> pairs):
+
+=item C<OpenBlasLapackBackend> (C<'openblas-lapack'>) — preferred SIMD/multithreaded backend calling C<cblas_d*> / C<cblas_z*> and LAPACK C<d*> / C<z*>.
+=item C<RefBlasLapackBackend> (C<'blas-lapack'>) — portable Netlib Fortran BLAS + LAPACK fallback.
+=item C<PureRakuBackend> (C<'pure-raku'>) — zero-dependency Raku implementation of real & complex BLAS, LU, Cholesky, Householder QR, and Jacobi SVD / Hermitian eigensolvers.
+
+The process-wide dynamic variable C<$*LINALG-BACKEND> is initialized via C<detect-backend()>, honoring C<RAKU_LINALG_BACKEND>, C<RAKU_OPENBLAS_LIB>, C<RAKU_BLAS_LIB>, and C<RAKU_LAPACK_LIB>.
+
+=head1 BACKENDS AND HELPERS
+
+=end pod
+
 use NativeCall;
 use Math::Linalg::Exception;
 
@@ -29,20 +60,31 @@ sub to-blas-int32(int $val, Str $op --> int32) {
 #| Pluggable linear algebra execution backend operating on flat column-major CArray[num64]
 #| (both real num64 and interleaved (re, im) double-complex buffers).
 role Backend is export { # UNCOVERABLE
+    #| Short identifier of this backend ('openblas-lapack', 'blas-lapack', or 'pure-raku').
     method name(--> Str:D) { ... } # UNCOVERABLE
 
     # --- Real double-precision (num64) kernels ---
+    #| Real double-precision inner product x^T * y.
     method dot(CArray[num64] $x, CArray[num64] $y, int $n --> num64) { ... } # UNCOVERABLE
+    #| Real Euclidean 2-norm ||x||_2.
     method norm2(CArray[num64] $x, int $n --> num64) { ... } # UNCOVERABLE
+    #| Real matrix-vector multiply y := alpha * A * x + beta * y (column-major m x n).
     method gemv(int $m, int $n, num64 $alpha, CArray[num64] $A, CArray[num64] $x, num64 $beta, CArray[num64] $y) { ... } # UNCOVERABLE
+    #| Real matrix-matrix multiply C := alpha * A * B + beta * C (column-major m x k * k x n).
     method gemm(int $m, int $n, int $k, num64 $alpha, CArray[num64] $A, CArray[num64] $B, num64 $beta, CArray[num64] $C) { ... } # UNCOVERABLE
+    #| Out-of-place real column-major transpose (rows x cols -> cols x rows).
     method transpose(int $rows, int $cols, CArray[num64] $A, CArray[num64] $out) { ... } # UNCOVERABLE
 
+    #| In-place real LU linear solve overwriting A with LU factors and B with solution X; returns 0 on success.
     method solve-inplace(int $n, int $nrhs, CArray[num64] $A, CArray[num64] $B --> int) { ... } # UNCOVERABLE
+    #| In-place real matrix inversion overwriting A with A^-1; returns 0 on success.
     method inv-inplace(int $n, CArray[num64] $A --> int) { ... } # UNCOVERABLE
+    #| Destructive real determinant computation overwriting scratch A.
     method det-inplace(int $n, CArray[num64] $A --> num64) { ... } # UNCOVERABLE
+    #| In-place real lower-triangular Cholesky factorization overwriting A with L; returns 0 on success.
     method cholesky-inplace(int $n, CArray[num64] $A --> int) { ... } # UNCOVERABLE
 
+    #| Non-destructive real linear solve A * X = B writing solution into X.
     method solve(int $n, int $nrhs, CArray[num64] $A, CArray[num64] $B, CArray[num64] $X --> int) {
         my $work-a = clone-carray($A, $n * $n);
         loop (my int $i = 0; $i < $n * $nrhs; $i = $i + 1) {
@@ -51,6 +93,7 @@ role Backend is export { # UNCOVERABLE
         self.solve-inplace($n, $nrhs, $work-a, $X)
     }
 
+    #| Non-destructive real matrix inversion writing A^-1 into $out.
     method inv(int $n, CArray[num64] $A, CArray[num64] $out --> int) {
         loop (my int $i = 0; $i < $n * $n; $i = $i + 1) {
             $out[$i] = $A[$i];
@@ -58,11 +101,13 @@ role Backend is export { # UNCOVERABLE
         self.inv-inplace($n, $out)
     }
 
+    #| Non-destructive real determinant det(A).
     method det(int $n, CArray[num64] $A --> num64) {
         my $work-a = clone-carray($A, $n * $n);
         self.det-inplace($n, $work-a)
     }
 
+    #| Non-destructive real lower-triangular Cholesky factorization writing L into $L.
     method cholesky(int $n, CArray[num64] $A, CArray[num64] $L --> int) {
         loop (my int $i = 0; $i < $n * $n; $i = $i + 1) {
             $L[$i] = $A[$i];
@@ -70,22 +115,37 @@ role Backend is export { # UNCOVERABLE
         self.cholesky-inplace($n, $L)
     }
 
+    #| Real reduced QR factorization A = Q * R (m x k and k x n, k = min(m, n)).
     method qr(int $m, int $n, CArray[num64] $A, CArray[num64] $Q, CArray[num64] $R --> int) { ... } # UNCOVERABLE
+    #| Real thin Singular Value Decomposition A = U * diag(S) * Vt.
     method svd(int $m, int $n, CArray[num64] $A, CArray[num64] $U, CArray[num64] $S, CArray[num64] $Vt --> int) { ... } # UNCOVERABLE
+    #| Real symmetric eigendecomposition A = V * diag(W) * V^T with ascending eigenvalues W.
     method eigh(int $n, CArray[num64] $A, CArray[num64] $W, CArray[num64] $V --> int) { ... } # UNCOVERABLE
 
     # --- Complex double-precision (interleaved re, im in CArray[num64]) kernels ---
+    #| Conjugate-linear complex inner product x^H * y.
     method zdotc(CArray[num64] $x, CArray[num64] $y, int $n --> Complex:D) { ... } # UNCOVERABLE
+    #| Complex Euclidean/Hermitian 2-norm ||x||_2.
     method dznrm2(CArray[num64] $x, int $n --> num64) { ... } # UNCOVERABLE
+    #| Complex matrix-vector multiply y := A * x (interleaved double-complex).
     method zgemv(int $m, int $n, CArray[num64] $A, CArray[num64] $x, CArray[num64] $y) { ... } # UNCOVERABLE
+    #| Complex matrix-matrix multiply C := A * B (interleaved double-complex).
     method zgemm(int $m, int $n, int $k, CArray[num64] $A, CArray[num64] $B, CArray[num64] $C) { ... } # UNCOVERABLE
+    #| Complex transpose (A^T) or conjugate transpose (A^H when $conj is True).
     method ztranspose(int $rows, int $cols, CArray[num64] $A, CArray[num64] $out, Bool $conj) { ... } # UNCOVERABLE
+    #| Complex linear system solver A * X = B.
     method zsolve(int $n, int $nrhs, CArray[num64] $A, CArray[num64] $B, CArray[num64] $X --> int) { ... } # UNCOVERABLE
+    #| Complex matrix inversion A^-1.
     method zinv(int $n, CArray[num64] $A, CArray[num64] $out --> int) { ... } # UNCOVERABLE
+    #| Complex determinant det(A).
     method zdet(int $n, CArray[num64] $A --> Complex:D) { ... } # UNCOVERABLE
+    #| Hermitian positive-definite Cholesky factorization A = L * L^H.
     method zcholesky(int $n, CArray[num64] $A, CArray[num64] $L --> int) { ... } # UNCOVERABLE
+    #| Complex reduced QR factorization A = Q * R.
     method zqr(int $m, int $n, CArray[num64] $A, CArray[num64] $Q, CArray[num64] $R --> int) { ... } # UNCOVERABLE
+    #| Complex thin Singular Value Decomposition A = U * diag(S) * V^H.
     method zsvd(int $m, int $n, CArray[num64] $A, CArray[num64] $U, CArray[num64] $S, CArray[num64] $Vt --> int) { ... } # UNCOVERABLE
+    #| Complex Hermitian eigendecomposition A = V * diag(W) * V^H with real ascending eigenvalues W.
     method zeigh(int $n, CArray[num64] $A, CArray[num64] $W, CArray[num64] $V --> int) { ... } # UNCOVERABLE
 }
 
@@ -1517,3 +1577,17 @@ sub detect-backend(--> Backend:D) is export {
 
 PROCESS::<$LINALG-BACKEND> := my $ = detect-backend()
     unless PROCESS::<$LINALG-BACKEND>:exists;
+
+=begin pod
+
+=head1 AUTHOR
+
+Rafael Alisson Schipiura <rafaelschipiura@gmail.com>
+
+=head1 COPYRIGHT AND LICENSE
+
+Copyright 2026 Rafael Alisson Schipiura
+
+This library is free software; you can redistribute it and/or modify it under the Artistic License 2.0.
+
+=end pod
