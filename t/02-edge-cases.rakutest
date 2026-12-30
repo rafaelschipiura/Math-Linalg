@@ -1,0 +1,53 @@
+use v6.d;
+use Test;
+use lib $*PROGRAM.parent.add('lib');
+use Test::Linalg;
+use Math::Linalg;
+
+plan 29;
+
+my num64 @One[1;1]; @One[0;0] = 4e0;
+my num64 @OneInv[1;1]; @OneInv[0;0] = 0.25e0;
+my num64 @OneChol[1;1]; @OneChol[0;0] = 2e0;
+is-approx det(@One), 4e0, 1e-12, '1x1 det';
+approx-mat(inv(@One), @OneInv, 1e-12, '1x1 inv');
+approx-mat(cholesky(@One), @OneChol, 1e-12, '1x1 cholesky');
+is-approx solve(@One, [12])[0], 3e0, 1e-12, '1x1 solve';
+
+my @Swap = [[0, 1], [1, 0]];
+is-approx det(@Swap), -1e0, 1e-12, 'det of permutation matrix is -1';
+is-approx solve(@Swap, [5, 7])[0], 7e0, 1e-12, 'solve with zero diagonal (pivoting)';
+
+my num64 @SwapFast[2;2] = (0e0, 1e0), (1e0, 0e0);
+is-approx det(@SwapFast), -1e0, 1e-12, 'fast det of permutation matrix is -1';
+approx-vec(solve(@SwapFast, [5e0, 7e0]), [7e0, 5e0], 1e-12, 'fast solve with zero diagonal (pivoting)');
+
+my num64 @SingFast[2;2] = (1e0, 2e0), (2e0, 4e0);
+is-approx det(@SingFast), 0e0, 1e-12, 'fast det of singular matrix is 0e0';
+
+my num64 @ZeroCol[2;2] = (0e0, 1e0), (0e0, 0e0);
+my (@QZ, @RZ) := qr(@ZeroCol);
+approx-mat(matmul(@QZ, @RZ), @ZeroCol, 1e-12, 'QR with zero-norm column reconstructs matrix');
+
+my num64 @DescDiag[2;2] = (5e0, 0e0), (0e0, 1e0);
+my (@wd, @Vd) := eigh(@DescDiag);
+approx-vec(@wd, [1e0, 5e0], 1e-12, 'eigh sorts descending diagonal eigenvalues into ascending order');
+my num64 @Wd-mat[2;2] = (@wd[0], 0e0), (0e0, @wd[1]);
+approx-mat(matmul(@DescDiag, @Vd), matmul(@Vd, @Wd-mat), 1e-12, 'eigh eigenvector swap preserves A * V == V * diag(w)');
+
+my num64 @W[2;4] = (1e0, 2e0, 3e0, 4e0), (5e0, 6e0, 7e0, 8e0);
+my (@Q, @R) := qr(@W);
+is-deeply @Q.shape, (2, 2), 'wide QR Q shape';
+is-deeply @R.shape, (2, 4), 'wide QR R shape';
+approx-mat(matmul(@Q, @R), @W, 1e-11, 'wide QR: Q * R == W');
+
+my (@U, @S, @Vt) := svd(@W);
+is-deeply @U.shape, (2, 2), 'wide SVD U shape';
+is @S.elems, 2, 'wide SVD S elems';
+is-deeply @Vt.shape, (2, 4), 'wide SVD Vt shape';
+my num64 @Sd[2;2] = (@S[0], 0e0), (0e0, @S[1]);
+approx-mat(matmul(matmul(@U, @Sd), @Vt), @W, 1e-10, 'wide SVD: U * S * Vt == W');
+
+my num64 @A2[2;2] = (1e0, 2e0), (3e0, 4e0);
+my num64 @B2[2;2] = (5e0, 6e0), (7e0, 8e0);
+approx-mat(@A2 mm @B2, matmul(@A2, @B2), 1e-12, 'infix:<mm> matches matmul');

@@ -1,0 +1,261 @@
+use v6.d;
+use Test;
+use lib $*PROGRAM.parent.parent.add('t/lib');
+use Test::Linalg;
+use Math::Linalg;
+use Math::Linalg::Exception;
+
+plan 6;
+
+# Roast-modeled specification tests for Math::Linalg operations, operators,
+# and returned shaped containers (mirroring S03-operators, S03-metaops,
+# S03-feeds, S09-multidim, S09-typed-arrays, and S02-types).
+
+subtest 'S03 operators & metaoperators on infix:<mm>' => {
+    plan 39;
+    is &infix:<mm>.prec<prec>, &infix:<*>.prec<prec>, 'infix:<mm> has multiplicative precedence matching *';
+    is &infix:<mm>.prec<assoc>, 'left', 'infix:<mm> is left-associative';
+
+    my $A = [[1, 2], [0, 1]];
+    my $B = [[2, 0], [1, 2]];
+    my $C = [[1, 1], [2, 3]];
+
+    # Chained left-associative product (2x3) mm (3x2) mm (2x4)
+    my $M1 = [[1, 2, 3], [4, 5, 6]];
+    my $M2 = [[1, 0], [0, 1], [1, 1]];
+    my $M3 = [[2, 0, 1, 1], [0, 2, 1, 0]];
+    my @chain := $M1 mm $M2 mm $M3;
+    is-deeply @chain.shape, (2, 4), 'chained (2x3) mm (3x2) mm (2x4) associates left -> (2, 4)';
+
+    # [mm] reduction metaoperator (S03-metaops/reduce.t)
+    my @red-mm := [mm] ($A, $B, $C);
+    my @manual := ($A mm $B) mm $C;
+    is-deeply @red-mm.flat.List, @manual.flat.List, '[mm] ($A, $B, $C) matches ($A mm $B) mm $C';
+
+    # 0-argument & 1-argument reductions + Identity monoid laws (S03-operators/reduce-le1arg.t)
+    ok ([mm] ()) === Identity, '0-arg [mm] () returns Identity';
+    ok matmul() === Identity, '0-arg matmul() returns Identity';
+    my @empty-mats;
+    ok ([mm] @empty-mats) === Identity, '[mm] on empty Array returns Identity';
+    is-deeply ([\mm] ()), (), '0-arg triangular scan [\mm] () returns ()';
+    is-deeply ([mm] ($A,)), $A, '1-arg [mm] ($A,) returns $A';
+    ok !dot().defined, '0-arg dot() returns undefined Failure (non-unital, like [/] ())';
+
+    # Left & right Identity laws on rectangular (2x3) matrix $M1
+    my @left-id  := ([mm] ()) mm $M1;
+    my @right-id := $M1 mm ([mm] ());
+    is-deeply @left-id.shape,  (2, 3), 'Identity mm (2x3) preserves (2, 3) shape';
+    is-deeply @right-id.shape, (2, 3), '(2x3) mm Identity preserves (2, 3) shape';
+    is-deeply @left-id.flat.List,  (1, 2, 3, 4, 5, 6), 'Identity mm M1 == M1';
+    is-deeply @right-id.flat.List, (1, 2, 3, 4, 5, 6), 'M1 mm Identity == M1';
+    ok (Identity mm Identity) === Identity, 'Identity mm Identity === Identity';
+
+    # Linear algebra laws on Identity & eye($n)
+    is Identity.Str,  'Identity', 'Identity.Str';
+    is Identity.gist, 'Identity', 'Identity.gist';
+    is Identity.raku, 'Identity', 'Identity.raku';
+    ok matmul(Identity) === Identity, '1-arg matmul(Identity) === Identity';
+    is-deeply matmul($A).shape, (2, 2), '1-arg matmul($A) returns normalized 2D shaped matrix';
+    ok inv(Identity) === Identity, 'inv(Identity) === Identity';
+    ok transpose(Identity) === Identity, 'transpose(Identity) === Identity';
+    ok cholesky(Identity) === Identity, 'cholesky(Identity) === Identity';
+    my ($qI, $rI) = qr(Identity);
+    ok ($qI === Identity && $rI === Identity), 'qr(Identity) returns (Identity, Identity)';
+    is det(Identity), 1, 'det(Identity) == 1 (exact Int)';
+    isa-ok det(Identity), Int, 'det(Identity) is Int';
+    isa-ok det(Identity, :fast), Num, 'det(Identity, :fast) is Num';
+    is matvec(Identity, [7, 8, 9]).List, (7, 8, 9), 'matvec(Identity, x) == x';
+    is solve(Identity, [7, 8, 9]).List,  (7, 8, 9), 'solve(Identity, b) == b';
+    is-deeply solve(Identity, $M1).flat.List, (1, 2, 3, 4, 5, 6), 'solve(Identity, 2D) preserves 2D matrix';
+
+    my @I3 := eye(3);
+    is-deeply @I3.shape, (3, 3), 'eye(3) shape is (3, 3)';
+    is @I3.flat, (1, 0, 0, 0, 1, 0, 0, 0, 1), 'eye(3) exact Int entries';
+    my @I2f := Identity.of-size(2, :fast);
+    ok @I2f.of =:= num64, 'Identity.of-size(2, :fast) returns array[num64]';
+
+    # Triangular scan [\mm] (S03-metaops/reduce.t)
+    my @scan = [\mm] ($A, $B, $C);
+    is @scan.elems, 3, '[\mm] produces 3 partial products';
+    is-deeply @scan[2].flat.List, @manual.flat.List, '[\mm] final element matches full product';
+
+    # In-place assignment metaoperator mm= (S03-operators/inplace.t)
+    my $acc = [[1, 2], [0, 1]];
+    $acc mm= $B;
+    $acc mm= $C;
+    is-deeply $acc.flat.List, @manual.flat.List, '$acc mm= $B; $acc mm= $C works';
+
+    # Zip metaoperator Zmm (S03-metaops/zip.t)
+    my @zipped = ($A, $B) Zmm ($B, $C);
+    is @zipped.elems, 2, 'Zmm produces 2 pairwise matrix products';
+    is-deeply @zipped[0].flat.List, ($A mm $B).flat.List, 'Zmm element 0';
+    is-deeply @zipped[1].flat.List, ($B mm $C).flat.List, 'Zmm element 1';
+};
+
+sub verify-s09-shaped-matrix(@mat, Str $mode, @expected-flat) {
+    subtest "S09-multidim 2D shaped return conformance ($mode)" => {
+        plan 39;
+        is @mat.shape, (2;2), "$mode: .shape is (2;2)";
+        is @mat.elems, 2, "$mode: .elems is size of first dimension";
+        ok @mat.eager === @mat, "$mode: .eager is identity";
+        lives-ok { @mat.sink }, "$mode: .sink lives";
+        is @mat.is-lazy, False, "$mode: .is-lazy is False";
+
+        for <push append unshift prepend splice> -> $op {
+            throws-like { @mat."$op"(1) }, X::IllegalOnFixedDimensionArray, operation => $op,
+                "$mode: .$op throws X::IllegalOnFixedDimensionArray";
+        }
+        for <pop shift reverse> -> $op {
+            throws-like { @mat."$op"() }, X::IllegalOnFixedDimensionArray, operation => $op,
+                "$mode: .$op throws X::IllegalOnFixedDimensionArray";
+        }
+        throws-like { @mat.rotate(1) }, X::IllegalOnFixedDimensionArray, operation => 'rotate',
+            "$mode: .rotate throws X::IllegalOnFixedDimensionArray on 2D";
+
+        my ($v00, $v01, $v10, $v11) = @expected-flat;
+        is @mat.keys, ((0, 0), (0, 1), (1, 0), (1, 1)), "$mode: .keys gives (r, c) pairs";
+        is @mat.values, @expected-flat, "$mode: .values walks leaves in (r, c) order";
+        is @mat.kv, ((0, 0), $v00, (0, 1), $v01, (1, 0), $v10, (1, 1), $v11), "$mode: .kv";
+        is @mat.pairs, ((0, 0) => $v00, (0, 1) => $v01, (1, 0) => $v10, (1, 1) => $v11), "$mode: .pairs";
+        is @mat.antipairs, ($v00 => (0, 0), $v01 => (0, 1), $v10 => (1, 0), $v11 => (1, 1)), "$mode: .antipairs";
+
+        my $iter = @mat.iterator;
+        for ^4 -> $i {
+            is $iter.pull-one, @expected-flat[$i], "$mode: .iterator pull-one ($i)";
+        }
+        ok $iter.pull-one =:= IterationEnd, "$mode: .iterator ends with IterationEnd";
+
+        is @mat.flat, @expected-flat, "$mode: .flat gives leaves";
+        is @mat.join(','), @expected-flat.join(','), "$mode: .join over leaves";
+        is @mat.gist, "[[$v00 $v01]\n [$v10 $v11]]", "$mode: .gist represents 2D structure";
+
+        lives-ok { @mat[*;0] }, "$mode: partially dimensioned view [*;0] lives";
+        is @mat[*;0], ($v00, $v10), "$mode: column slice [*;0] values";
+        ok @mat.EXISTS-POS(0, 0), "$mode: EXISTS-POS(0, 0)";
+        ok @mat.EXISTS-POS(1, 1), "$mode: EXISTS-POS(1, 1)";
+        nok @mat.EXISTS-POS(1, 2), "$mode: !EXISTS-POS(1, 2)";
+        ok @mat.EXISTS-POS(0), "$mode: partial EXISTS-POS(0)";
+        nok @mat.EXISTS-POS(2), "$mode: !EXISTS-POS(2)";
+
+        my $sentinel = $v00 ~~ Num ?? 999e0 !! 999;
+        dies-ok { @mat.AT-POS(2, 0) }, "$mode: AT-POS out of bounds dies (row)";
+        dies-ok { @mat.AT-POS(0, 2) }, "$mode: AT-POS out of bounds dies (col)";
+        throws-like { @mat[0] = $sentinel }, X::NotEnoughDimensions,
+            operation => 'assign to', got-dimensions => 1, needed-dimensions => 2,
+            "$mode: 1D assign to 2D throws X::NotEnoughDimensions";
+
+        my @cloned := @mat.clone;
+        is-deeply @cloned.shape, (2, 2), "$mode: .clone retains shape";
+        @cloned[1;1] = $sentinel;
+        is @mat[1;1], $v11, "$mode: .clone has independent storage";
+    };
+}
+
+my @exact-mat := matmul([[19, 22], [43, 50]], [[1, 0], [0, 1]]);
+verify-s09-shaped-matrix(@exact-mat, 'exact Array(:shape(2,2))', (19, 22, 43, 50));
+
+my @fast-mat := matmul([[19, 22], [43, 50]], [[1, 0], [0, 1]], :fast);
+verify-s09-shaped-matrix(@fast-mat, 'fast array[num64](:shape(2,2))', (19e0, 22e0, 43e0, 50e0));
+
+subtest 'S09-multidim 1D shaped vector return conformance (reverse & rotate allowed)' => {
+    plan 12;
+    for ('exact' => matvec([[1, 0], [0, 1], [1, 1]], [10, 20]),
+         'fast'  => matvec([[1, 0], [0, 1], [1, 1]], [10, 20], :fast)) -> (:key($mode), :value(@vec)) {
+        is @vec.shape, (3,), "$mode 1D: .shape is (3,)";
+        is @vec.elems, 3, "$mode 1D: .elems is 3";
+        is @vec.keys, (0, 1, 2), "$mode 1D: .keys gives plain Int indices";
+        throws-like { @vec.push(1) }, X::IllegalOnFixedDimensionArray, operation => 'push',
+            "$mode 1D: .push throws X::IllegalOnFixedDimensionArray";
+        is @vec.reverse.List, [30, 20, 10].map({ $mode eq 'fast' ?? $_.Num !! $_ }).List,
+            "$mode 1D: .reverse is allowed on 1-dim shaped array";
+        is @vec.rotate(1).List, [20, 30, 10].map({ $mode eq 'fast' ?? $_.Num !! $_ }).List,
+            "$mode 1D: .rotate is allowed on 1-dim shaped array";
+    }
+};
+
+subtest 'S02/S09/S03 polymorphic inputs: shaped Object/Native arrays, Range, Seq, lazy, feeds' => {
+    plan 17;
+    my @obj := Array.new(:shape(2;2), [3, 1], [1, 2]);
+    is det(@obj), 5, 'det on Array.new(:shape(2;2)) returns exact Int 5';
+
+    my @nint := array[int].new(:shape(2;2));
+    @nint[0;0] = 3; @nint[0;1] = 1; @nint[1;0] = 1; @nint[1;1] = 2;
+    is det(@nint), 5, 'det on array[int].new(:shape(2;2)) returns exact Int 5';
+
+    my @nnum := array[num].new(:shape(2;2));
+    @nnum[0;0] = 3e0; @nnum[0;1] = 1e0; @nnum[1;0] = 1e0; @nnum[1;1] = 2e0;
+    isa-ok det(@nnum), Num, 'det on array[num].new(:shape(2;2)) uses fast Num path';
+    is-approx det(@nnum), 5e0, 1e-12, 'det on array[num] value';
+
+    my num32 @nnum32[2;2] = (3e0, 1e0), (1e0, 2e0);
+    isa-ok det(@nnum32), Num, 'det on shaped num32[2;2] uses fast Num path';
+    is-approx det(@nnum32), 5e0, 1e-6, 'det on array[num32] value';
+
+    is dot(1..3, 4..6), 32, 'dot(1..3, 4..6) works on Range and stays exact Int';
+    my $rr = dot(0.5 .. 1.5, [1, 1]);
+    isa-ok $rr, Rat, 'dot on Rat Range stays exact Rat';
+    ok $rr == 2.0, 'dot(0.5 .. 1.5, [1, 1]) == 2.0';
+
+    my $seq1 = (1..3).map(* * 2);
+    my $seq2 = (1..3).map(* + 1);
+    is dot($seq1, $seq2), 40, 'dot on uncached 1D Seqs works without X::Seq::Consumed';
+
+    my $mat-seq = (^2).map(-> $i { (^2).map(-> $j { $i == $j ?? 3 !! 1 }) });
+    is det($mat-seq), 8, 'det on 2D Seq-of-Seqs works and stays exact Int';
+
+    throws-like { norm(1..*) }, X::Math::Linalg::InvalidArgument,
+        'infinite Range 1..* throws X::Math::Linalg::InvalidArgument';
+    throws-like { dot((1..*).map(* * 2), [1, 2, 3]) }, X::Math::Linalg::InvalidArgument,
+        'lazy infinite Seq throws X::Math::Linalg::InvalidArgument';
+    throws-like { det([1..*, 1..*]) }, X::Math::Linalg::InvalidArgument,
+        '2D matrix with lazy infinite row throws X::Math::Linalg::InvalidArgument';
+
+    my $fed-det = ($[[3, 1], [1, 2]] ==> inv() ==> det());
+    isa-ok $fed-det, Rat, '==> feed pipeline preserves exact Rat';
+    ok $fed-det == 1/5, '($[[3, 1], [1, 2]] ==> inv() ==> det()) == 1/5';
+
+    my @rtl;
+    @rtl <== det() <== inv() <== $[[3, 1], [1, 2]];
+    ok @rtl[0] == 1/5, 'RTL <== feed pipeline works and preserves exact Rat';
+};
+
+subtest 'S02-literals/allomorphic.t & S12-enums: Allomorphs and Enumerations' => {
+    plan 16;
+    enum Severity <Low Med High>;
+    enum Color (Red => 'red', Green => 'green', Blue => 'blue');
+
+    # Structural ops (transpose, Identity) preserve Allomorphs and Enums intact
+    my @t-allo := transpose([[ <0042>, <0007> ], [ <0001>, <0002> ]]);
+    isa-ok @t-allo[0;0], IntStr, 'transpose preserves IntStr allomorph';
+    is @t-allo[0;0].Str, '0042', 'transposed IntStr retains leading-zero Str "0042"';
+    is +@t-allo[0;0], 42, 'transposed IntStr retains Numeric 42';
+
+    my @t-enum := transpose([[Severity::Low, Severity::Med], [Severity::Med, Severity::High]]);
+    isa-ok @t-enum[0;1], Severity, 'transpose preserves NumericEnumeration instance';
+    is @t-enum[0;1].Str, 'Med', 'transposed Enum .Str is "Med"';
+
+    # Arithmetic / Linalg ops narrow Allomorphs & Int-backed Enums to exact Int/Rat/Num
+    my $d-intstr = dot(<1 2 3>, <4 5 6>);
+    ok $d-intstr.^name eq 'Int', 'dot(<1 2 3>, <4 5 6>) narrows IntStr to pure Int';
+    is $d-intstr, 32, 'dot(<1 2 3>, <4 5 6>) == 32';
+
+    my $d-ratstr = dot(<0.1 0.2>, <1 1>);
+    ok $d-ratstr.^name eq 'Rat', 'dot(<0.1 0.2>, <1 1>) narrows RatStr to pure Rat';
+    ok $d-ratstr == 0.3, 'dot(<0.1 0.2>, <1 1>) == 0.3';
+
+    my $d-numstr = dot(<1e0 2e0>, <3 4>);
+    isa-ok $d-numstr, Num, 'NumStr triggers fast Num track';
+    is-approx $d-numstr, 11e0, 1e-12, 'dot(<1e0 2e0>, <3 4>) == 11e0';
+
+    my $det-enum = det([[Severity::Low, Severity::Med], [Severity::Med, Severity::High]]);
+    ok $det-enum.^name eq 'Int', 'det on NumericEnumeration narrows to pure Int';
+    is $det-enum, -1, 'det([[Low, Med], [Med, High]]) == -1';
+
+    my @sol-enum := solve([[Severity::Med, Severity::High], [Severity::High, Severity::Med]], [1, 1]);
+    isa-ok @sol-enum[0], Rat, 'solve on NumericEnumeration narrows to exact Rat';
+    ok @sol-enum[0] == 1/3 && @sol-enum[1] == 1/3, 'solve on NumericEnumeration == (1/3, 1/3)';
+
+    # Unordered StringyEnumeration is nominal (!Numeric) and rejected cleanly
+    throws-like { dot([Color::Red, Color::Blue], [1, 2]) }, X::Math::Linalg::InvalidArgument,
+        'unordered StringyEnumeration rejected as unencoded nominal data';
+};

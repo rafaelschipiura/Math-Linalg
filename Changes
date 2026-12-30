@@ -1,0 +1,6 @@
+Revision history for Math::Linalg
+
+{{$NEXT}}
+    - Initial release: Kernel-first pluggable backend (PureRakuBackend + BlasLapackBackend)
+    - Multi-dispatch API for native arrays, shaped arrays, and Positional containers
+    - Core operations: dot, norm, matvec, matmul, transpose, solve, inv, det, cholesky, qr, svd, eigh

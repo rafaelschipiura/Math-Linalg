@@ -1,0 +1,32 @@
+use v6.d;
+use Test;
+
+my IO::Path $pkg-root = $*PROGRAM.parent.parent;
+my %meta = Rakudo::Internals::JSON.from-json($pkg-root.add('META6.json').slurp);
+my @modules = %meta<provides>.keys.sort;
+
+plan @modules.elems;
+
+for @modules -> $mod-name {
+    require ::($mod-name);
+    my $pkg = ::($mod-name);
+    my %exports = ($pkg.WHO<EXPORT>:exists) && ($pkg.WHO<EXPORT>.WHO<DEFAULT>:exists)
+        ?? $pkg.WHO<EXPORT>.WHO<DEFAULT>.WHO
+        !! ();
+
+    subtest "Exported API .WHY declarator docs: $mod-name" => {
+        my @keys = %exports.keys.sort;
+        plan @keys.elems max 1;
+        if !@keys {
+            pass "$mod-name has no default exports";
+        }
+        else {
+            for @keys -> $sym {
+                my $obj := %exports{$sym};
+                my $why = $obj.WHY;
+                ok ($why.defined && $why.Str.trim.chars > 0),
+                    "$mod-name exports documented symbol $sym";
+            }
+        }
+    };
+}

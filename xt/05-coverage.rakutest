@@ -1,0 +1,9 @@
+use v6.d;
+use lib $*PROGRAM.parent(2);
+use Test::Coverage;
+
+plan 1;
+
+chdir $*PROGRAM.parent(2);
+
+diag report unless uncovered-at-most 0;

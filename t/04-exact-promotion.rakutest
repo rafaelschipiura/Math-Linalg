@@ -1,0 +1,128 @@
+use v6.d;
+use Test;
+use lib $*PROGRAM.parent.add('lib');
+use Test::Linalg;
+use Math::Linalg;
+use Math::Linalg::Exception;
+
+plan 3;
+
+subtest 'Exact Int ring operations (default)' => {
+    plan 10;
+    my $d = dot([1, 2, 3], [4, 5, 6]);
+    isa-ok $d, Int, 'dot(Int, Int) returns exact Int';
+    is $d, 32, 'dot(Int, Int) == 32';
+
+    is dot([True, False, True], [10, 20, 30]), 40, 'Bool promotes to exact Int';
+
+    my @mv := matvec([[1, 2], [3, 4]], [5, 6]);
+    isa-ok @mv[0], Int, 'matvec(Int, Int) elements are exact Int';
+    is-deeply [@mv[0], @mv[1]], [17, 39], 'matvec(Int, Int) exact values';
+
+    my @mm := [[1, 2], [3, 4]] mm [[5, 6], [7, 8]];
+    isa-ok @mm[0;0], Int, 'matmul(Int, Int) elements are exact Int';
+    is @mm[0;0], 19, 'matmul [0;0]';
+    is @mm[1;1], 50, 'matmul [1;1]';
+
+    # Catastrophic-cancellation test beyond IEEE-754 53-bit mantissa (10^18):
+    # (10^18 + 1)*(10^18 - 1) - (10^18)^2 == -1
+    my Int $big = 10 ** 18;
+    my @BigMat = [[$big + 1, $big], [$big, $big - 1]];
+    my $exact-d = det(@BigMat);
+    isa-ok $exact-d, Int, 'Bareiss det on huge Int matrix returns Int';
+    is $exact-d, -1, 'Bareiss det avoids float64 catastrophic cancellation (exact -1)';
+};
+
+subtest 'Exact Rat & FatRat field operations (default, no float degradation)' => {
+    plan 12;
+    my $rd = det([[0.1, 0.2], [0.3, 0.7]]);
+    isa-ok $rd, Rat, 'det(Rat) returns exact Rat';
+    ok $rd == 0.01, 'det([[0.1, 0.2], [0.3, 0.7]]) == 0.01 exactly (no float drift)';
+    is det([[1, 2], [2, 4]]), 0, 'exact Int Bareiss singular det == 0';
+    ok det([[0.1, 0.2], [0.2, 0.4]]) == 0, 'exact Rat singular det == 0';
+
+    my @sol := solve([[2, 1], [1, 2]], [1, 0]);
+    isa-ok @sol[0], Rat, 'solve(Int, Int) narrows exact solution to Rat';
+    ok @sol[0] == 2/3 && @sol[1] == -1/3, 'solve returns exact <2/3> and <-1/3>';
+
+    my @sol2d := solve([[3, 1], [1, 2]], [[9, 3], [8, 1]]);
+    is-deeply @sol2d.shape, (2, 2), 'exact 2D solve returns (2, 2) shaped matrix';
+    is-deeply @sol2d.flat.List, (2.0, 1.0, 3.0, 0.0), 'exact 2D solve returns exact Rat values';
+
+    # Exact 5x5 Hilbert matrix inverse: H * H^-1 == I5 with ZERO error
+    my @H5 = (^5).map(-> $i { [(^5).map(-> $j { 1 / ($i + $j + 1) })] });
+    my @H5inv := inv(@H5);
+    my @Prod  := matmul(@H5, @H5inv);
+    my Bool $exact-id = True;
+    for ^5 -> $i {
+        for ^5 -> $j {
+            my $expected = $i == $j ?? 1 !! 0;
+            $exact-id = False unless @Prod[$i;$j] == $expected;
+        }
+    }
+    ok $exact-id, 'exact 5x5 Hilbert H * inv(H) == I with exact zero rational error';
+
+    # Raku Core $*RAT-OVERFLOW promotion parity (>64-bit Rat denominator):
+    # 1) Default $*RAT-OVERFLOW (Num): overflowing Rat promotes to Num just like Raku Core!
+    my Rat $r1 = 1 / (2 ** 40 + 1);
+    my Rat $r2 = 1 / (2 ** 40 + 3);
+    my $default-overflow = dot([$r1, $r2], [1, 1]);
+    isa-ok $default-overflow, Num, 'default $*RAT-OVERFLOW promotes overflowing >64-bit Rat to Num (Raku Core parity)';
+
+    # 2) Dynamic my $*RAT-OVERFLOW = FatRat: upgrades overflowing Rat to FatRat!
+    {
+        my $*RAT-OVERFLOW = FatRat;
+        my $fat-overflow = dot([$r1, $r2], [1, 1]);
+        isa-ok $fat-overflow, FatRat, 'my $*RAT-OVERFLOW = FatRat upgrades overflowing Rat to FatRat';
+    }
+
+    # 3) Explicit FatRat input: stays FatRat unconditionally!
+    my $fat-in = dot([$r1.FatRat, $r2], [1, 1]);
+    isa-ok $fat-in, FatRat, 'explicit FatRat input stays exact FatRat';
+};
+
+subtest 'Fast-mode triggers: Num/num64 contagion, :fast, fast { }, and $*FAST-MATH' => {
+    plan 13;
+    # 1. Contagious Num promotion
+    my $cd = dot([1, 2], [3e0, 4e0]);
+    isa-ok $cd, Num, 'mixing Int and Num promotes to fast Num';
+    is-approx $cd, 11e0, 1e-12, 'mixed dot value';
+
+    # 2. Explicit :fast adverb
+    my @fsol := solve([[2, 1], [1, 2]], [1, 0], :fast);
+    ok @fsol.of =:= num64, 'solve(..., :fast) returns native array[num64]';
+    is-approx @fsol[0], (2/3).Num, 1e-12, 'solve(:fast) [0]';
+
+    # 3. fast { } block
+    fast {
+        ok $*FAST-MATH, '$*FAST-MATH is True inside fast { }';
+        my @fmm := matmul([[1, 2], [3, 4]], [[5, 6], [7, 8]]);
+        ok @fmm.of =:= num64, 'matmul inside fast { } returns native array[num64]';
+    }
+    ok !$*FAST-MATH, '$*FAST-MATH restored to False outside fast { }';
+
+    # 4. Process-wide dynamic scoping via my $*FAST-MATH and temp $*FAST-MATH
+    {
+        my $*FAST-MATH = True;
+        my @finv := inv([[3, 1], [1, 2]]);
+        ok @finv.of =:= num64, 'my $*FAST-MATH = True switches inv to fast num64';
+    }
+    {
+        temp $*FAST-MATH = True;
+        is-approx det([[3, 1], [1, 2]]), 5e0, 1e-12, 'temp $*FAST-MATH = True works dynamically';
+    }
+
+    # 5. Irrational operations naturally promote Int/Rat -> num64 (matching Raku sqrt(2) -> Num)
+    my $nrm = norm([3, 4]);
+    isa-ok $nrm, Num, 'norm([3, 4]) promotes to Num';
+    is-approx $nrm, 5e0, 1e-12, 'norm([3, 4]) == 5e0';
+
+    # 6. Raku Core $*TOLERANCE respected by eigh
+    my @NearSym = [[1, 1 + 1e-4], [1, 2]];
+    throws-like { eigh(@NearSym) }, X::Math::Linalg::NotSymmetric,
+        'default $*TOLERANCE (1e-15) rejects 1e-4 asymmetry';
+    {
+        my $*TOLERANCE = 1e-3;
+        lives-ok { eigh(@NearSym) }, 'dynamic my $*TOLERANCE = 1e-3 relaxes eigh symmetry check';
+    }
+};

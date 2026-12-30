@@ -1,0 +1,60 @@
+use v6.d;
+use Test;
+
+# Syntactic & compiler-warning verification across all .rakumod and .rakutest files:
+# 1. `raku -c` compile check with zero STDERR warnings ("Potential difficulties:", etc.)
+# 2. `RAKUDO_RAKUAST=1 raku -c` RakuAST frontend compatibility check
+
+my IO::Path $pkg-root = $*PROGRAM.parent.parent.resolve;
+my IO::Path $lib-dir  = $pkg-root.add('lib').resolve;
+my IO::Path $tlib-dir = $pkg-root.add('t/lib').resolve;
+
+sub collect-raku-files(IO::Path $dir) {
+    return () unless $dir.e;
+    my @found;
+    my @stack = $dir;
+    while @stack {
+        my $cur = @stack.pop;
+        for $cur.dir -> $e {
+            if $e.d && !$e.basename.starts-with('.') {
+                @stack.push($e);
+            }
+            elsif $e.f && ($e.extension eq 'rakumod' || $e.extension eq 'rakutest') {
+                @found.push($e.resolve);
+            }
+        }
+    }
+    @found.sort
+}
+
+my @files = |collect-raku-files($pkg-root.add('lib')),
+            |collect-raku-files($pkg-root.add('t')),
+            |collect-raku-files($pkg-root.add('xt'));
+
+plan @files.elems * 3;
+
+for @files -> $f {
+    my $rel = $f.Str.substr($pkg-root.Str.chars + 1);
+    my @inc = "-I{$lib-dir}";
+    @inc.push("-I{$tlib-dir}") if $tlib-dir.e;
+
+    # 1. Standard frontend `raku -c` syntax check + zero warnings on STDERR
+    my $proc = run $*EXECUTABLE, |@inc, '-c', $f.Str, :out, :err;
+    my $err  = $proc.err.slurp(:close);
+    $proc.out.slurp(:close);
+
+    is $proc.exitcode, 0, "$rel: raku -c syntax OK"
+        or diag $err;
+    is $err.trim, '', "$rel: zero compiler warnings on STDERR"
+        or diag "Warnings in $rel:\n$err";
+
+    # 2. RakuAST frontend (`RAKUDO_RAKUAST=1 raku -c`) syntax & AST compilation check
+    my %ast-env = %*ENV;
+    %ast-env<RAKUDO_RAKUAST> = '1';
+    my $ast-proc = run $*EXECUTABLE, |@inc, '-c', $f.Str, :env(%ast-env), :out, :err;
+    my $ast-err  = $ast-proc.err.slurp(:close);
+    $ast-proc.out.slurp(:close);
+
+    is $ast-proc.exitcode, 0, "$rel: RAKUDO_RAKUAST=1 raku -c syntax OK"
+        or diag "RakuAST error in $rel:\n$ast-err";
+}

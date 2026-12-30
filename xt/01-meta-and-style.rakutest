@@ -1,0 +1,103 @@
+use v6.d;
+use Test;
+
+plan 6;
+
+my IO::Path $pkg-root = $*PROGRAM.parent.parent;
+my IO::Path $meta-file = $pkg-root.add('META6.json');
+
+ok $meta-file.e, 'META6.json exists';
+my %meta = Rakudo::Internals::JSON.from-json($meta-file.slurp);
+
+subtest 'App::Mi6 & META6.json required fields and files' => {
+    plan 12;
+    for <name description version perl authors license provides tags> -> $field {
+        ok %meta{$field}:exists, "META6.json has '$field'";
+    }
+    ok $pkg-root.add('dist.ini').s > 0,  'dist.ini exists and is non-empty';
+    ok $pkg-root.add('Changes').s > 0,   'Changes exists and is non-empty';
+    ok $pkg-root.add('LICENSE').s > 0,   'LICENSE exists and is non-empty';
+    ok $pkg-root.add('README.md').s > 0, 'README.md exists and is non-empty';
+};
+
+subtest 'META6.json provides <-> lib/ bidirectional consistency' => {
+    my %provides = %meta<provides>;
+    my @lib-files;
+    my @stack = $pkg-root.add('lib');
+    while @stack {
+        my $dir = @stack.pop;
+        for $dir.dir -> $entry {
+            if $entry.d {
+                next if $entry.basename.starts-with('.');
+                @stack.push($entry);
+            }
+            elsif $entry.extension eq 'rakumod' {
+                @lib-files.push($entry);
+            }
+        }
+    }
+
+    plan (%provides.elems * 2) + 1;
+    is @lib-files.elems, %provides.elems, 'every lib/**/*.rakumod is listed in META6.json provides';
+
+    for %provides.sort -> (:key($mod), :value($rel)) {
+        my $path = $pkg-root.add($rel);
+        ok $path.e, "$mod -> $rel exists";
+        my $src = $path.slurp;
+        ok ($src ~~ / ^^ 'unit' \s+ ('module'|'class'|'role') \s+ $mod \s* ';' /),
+            "$rel declares matching unit $mod";
+    }
+};
+
+sub collect-source-files(IO::Path $dir, Str $ext) {
+    my @found;
+    my @stack = $dir;
+    while @stack {
+        my $cur = @stack.pop;
+        next unless $cur.e;
+        for $cur.dir -> $entry {
+            if $entry.d {
+                next if $entry.basename.starts-with('.');
+                @stack.push($entry);
+            }
+            elsif $entry.extension eq $ext {
+                @found.push($entry);
+            }
+        }
+    }
+    @found.sort
+}
+
+my @mod-files  = |collect-source-files($pkg-root.add('lib'), 'rakumod'),
+                 |collect-source-files($pkg-root.add('t'), 'rakumod');
+my @test-files = |collect-source-files($pkg-root.add('t'), 'rakutest'),
+                 |collect-source-files($pkg-root.add('xt'), 'rakutest');
+my @all-raku   = |@mod-files, |@test-files;
+
+subtest 'Explicit Raku language version pragma (use v6.d;)' => {
+    my $ver = %meta<perl>;
+    plan @all-raku.elems;
+    for @all-raku -> $f {
+        my $txt = $f.slurp;
+        ok ($txt ~~ / ^ [ \s* '#' \N* \n ]* \s* 'use' \s+ 'v' $ver ';' /),
+            "{$f.basename}: starts with explicit 'use v$ver;'";
+    }
+};
+
+subtest 'Whitespace hygiene (no tabs or CRLF)' => {
+    plan @all-raku.elems * 2;
+    for @all-raku -> $f {
+        my $txt = $f.slurp;
+        nok $txt.contains("\t"), "{$f.basename}: no tab characters";
+        nok $txt.contains("\r"), "{$f.basename}: no CRLF line endings";
+    }
+};
+
+subtest 'Roast test discipline: explicit plan N and no done-testing' => {
+    plan @test-files.elems * 2;
+    for @test-files -> $tf {
+        my $txt = $tf.slurp;
+        ok ($txt ~~ / ^^ \s* 'plan' \s+ /), "{$tf.basename}: has explicit plan statement";
+        nok ($txt ~~ / ^^ \s* 'done-testing' /), "{$tf.basename}: does not use done-testing";
+    }
+};

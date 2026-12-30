@@ -1,0 +1,369 @@
+use v6.d;
+use Test;
+use lib $*PROGRAM.parent.add('lib');
+use Test::Linalg;
+use Math::Linalg;
+use Math::Linalg::Exception;
+
+plan 4;
+
+# Custom parametric typed VectorBuffer[T] and MatrixBuffer[T] mocks (verifying non-num64 container preservation)
+role TypedVec[::T = Numeric] does VectorBuffer[T] {
+    has @.items is required;
+    method shape(--> List:D) { (@!items.elems,) }
+    method AT-POS(Int:D $i)  { @!items[$i] }
+    method from-linalg-vec(@values, Mu :$of = Numeric) {
+        TypedVec.^parameterize($of).new(items => @values.Array)
+    }
+}
+
+role TypedMat[::T = Numeric] does MatrixBuffer[T] {
+    has @.grid is required;
+    has Bool:D $.hermitian = False;
+    method is-hermitian(--> Bool:D) { $!hermitian }
+    method shape(--> List:D) { (@!grid.elems, @!grid[0].elems) }
+    method AT-POS(Int:D $r, Int:D $c) { @!grid[$r][$c] }
+    method from-linalg-mat(@rows, Int:D $r, Int:D $c, Mu :$of = Numeric) {
+        TypedMat.^parameterize($of).new(grid => @rows.map(*.Array).Array)
+    }
+}
+
+sub shaped-f64(@rows) {
+    my int $r = @rows.elems;
+    my int $c = @rows[0].elems;
+    my $m = array[num64].new(:shape($r, $c));
+    for ^$r -> $i { for ^$c -> $j { $m[$i;$j] = @rows[$i][$j].Num } }
+    $m
+}
+
+sub shaped-cx(@rows) {
+    my int $r = @rows.elems;
+    my int $c = @rows[0].elems;
+    my $m = Array[Complex].new(:shape($r, $c));
+    for ^$r -> $i { for ^$c -> $j { $m[$i;$j] = @rows[$i][$j].Complex } }
+    $m
+}
+
+subtest 'Tightly-typed shaped array returns (.of) & parametric VectorBuffer/MatrixBuffer roles' => {
+    plan 27;
+
+    # 1. eye($n, :of(T)) across all ScalarType targets
+    ok eye(2).of              =:= Int,     'eye(2) defaults to Array[Int] (.of === Int)';
+    ok eye(2, :of(Rat)).of    =:= Rat,     'eye(2, :of(Rat)) returns Array[Rat]';
+    ok eye(2, :of(FatRat)).of =:= FatRat,  'eye(2, :of(FatRat)) returns Array[FatRat]';
+    ok eye(2, :of(Num)).of    =:= Num,     'eye(2, :of(Num)) returns Array[Num]';
+    ok eye(2, :of(Complex)).of =:= Complex,'eye(2, :of(Complex)) returns Array[Complex]';
+    ok eye(2, :of(num64)).of  =:= num64,   'eye(2, :of(num64)) returns array[num64]';
+    ok eye(2, :of(num32)).of  =:= num32,   'eye(2, :of(num32)) returns array[num32]';
+    ok eye(2, :of(int64)).of  =:= int64,   'eye(2, :of(int64)) returns array[int64]';
+    ok Identity.of-size(2, :of(Rat)).of =:= Rat, 'Identity.of-size(2, :of(Rat)) returns Array[Rat]';
+
+    # 2. Exact arithmetic tightens .of to Int / Rat / FatRat / Complex (never Mu)
+    my @m-int := matmul([[1, 2], [3, 4]], [[5, 6], [7, 8]]);
+    ok @m-int.of =:= Int, 'exact Int matmul returns Array[Int]';
+
+    my @v-int := matvec([[1, 2], [3, 4]], [5, 6]);
+    ok @v-int.of =:= Int, 'exact Int matvec returns Array[Int]';
+
+    my @sol-rat := solve([[2, 1], [1, 2]], [1, 0]);
+    ok @sol-rat.of =:= Rat, 'exact Int->Rat solve returns Array[Rat]';
+
+    my @inv-rat := inv([[2, 1], [1, 2]]);
+    ok @inv-rat.of =:= Rat, 'exact Int->Rat inv returns Array[Rat]';
+
+    my @sol-fat := solve([[2.FatRat, 1.FatRat], [1.FatRat, 2.FatRat]], [1, 0]);
+    ok @sol-fat.of =:= FatRat, 'FatRat solve returns Array[FatRat]';
+
+    # 3. Native 2D transpose preserves native element types (int64, num32)
+    my int64 @ni[2;3] = (1, 2, 3), (4, 5, 6);
+    my @nit := transpose(@ni);
+    ok @nit.of =:= int64, 'transpose(int64[2;3]) preserves native array[int64]';
+    is-deeply @nit.shape, (3, 2), 'transpose(int64[2;3]) shape is (3, 2)';
+
+    my num32 @nf[2;3] = (1e0, 2e0, 3e0), (4e0, 5e0, 6e0);
+    my @nft := transpose(@nf);
+    ok @nft.of =:= num64, 'transpose(num32[2;3]) promotes float track to array[num64]';
+
+    # 4. norm(:ord) exact vs Num return types
+    my $n1 = norm([-3, 4], :ord(1));
+    isa-ok $n1, Int, 'norm(Int, :ord(1)) returns exact Int';
+    is $n1, 7, 'norm([-3, 4], :ord(1)) == 7';
+
+    my $ninf = norm([-1.5, 0.25], :ord(Inf));
+    isa-ok $ninf, Rat, 'norm(Rat, :ord(Inf)) returns exact Rat';
+    ok $ninf == 1.5, 'norm([-1.5, 0.25], :ord(Inf)) == 1.5';
+
+    is-approx norm([3e0, 4e0], :ord(1)), 7e0, 1e-12, 'fast norm(:ord(1)) == 7e0';
+    is-approx norm([3e0, 4e0], :ord(Inf)), 4e0, 1e-12, 'fast norm(:ord(Inf)) == 4e0';
+    is-approx norm([3, 4], :ord(3)), (27e0 + 64e0) ** (1e0 / 3e0), 1e-12, 'general p-norm (:ord(3))';
+
+    # 5. Parametric VectorBuffer[T] & MatrixBuffer[T] container + element type preservation
+    my $tm = TypedMat[Int].new(grid => [[2, 1], [1, 2]]);
+    my $tv = TypedVec[Int].new(items => [1, 0]);
+    my $tsol = solve($tm, $tv);
+    does-ok $tsol, TypedVec[Rat], 'solve(TypedMat[Int], TypedVec[Int]) narrows container to TypedVec[Rat]';
+    my $tsol-fast = solve($tm, $tv, :fast);
+    does-ok $tsol-fast, TypedVec[num64], 'solve(..., :fast) narrows container to TypedVec[num64]';
+    role PlainMB does MatrixBuffer[Num] {
+        has @.g is required;
+        method shape(--> List:D) { (2, 2) }
+        method AT-POS(Int:D $r, Int:D $c) { @!g[$r][$c] }
+        method from-linalg-mat(@rows, Int:D $r, Int:D $c, Mu :$of = Numeric) { self }
+    }
+    nok PlainMB.new(g => [[1e0, 0e0], [0e0, 1e0]]).is-hermitian, 'default MatrixBuffer.is-hermitian is False';
+};
+
+subtest 'Typed Factorization objects (LU, Cholesky, QR, SVD, Eigen): destructuring & O(n^2) solvers' => {
+    plan 84;
+
+    # 1. LU factorization (exact Rat & fast num64)
+    my @A = [[0, 2], [3, 4]];
+    my $f-lu = lu(@A);
+    isa-ok $f-lu, LU, 'lu(@A) returns LU';
+    does-ok $f-lu, Factorization, 'LU does Factorization';
+    is-deeply $f-lu.shape, (2, 2), 'LU.shape';
+    is $f-lu.elems, 3, 'LU.elems == 3';
+    ok $f-lu.EXISTS-POS(2) && !$f-lu.EXISTS-POS(3), 'LU.EXISTS-POS';
+    ok !$f-lu[9].defined, 'LU out-of-bounds returns Failure';
+    my (@P, @L, @U) := $f-lu;
+    my ($P, $L, $U) = $f-lu;
+    is-deeply matmul($P, @A).flat.List, matmul($L, $U).flat.List, 'LU: P * A == L * U';
+    is det($f-lu), -6, 'det(LU) == -6';
+    is-deeply solve($f-lu, [4, 11]).flat.List, (1.0, 2.0), 'solve(LU, vec) exact';
+    is-deeply solve($f-lu, [[4, 2], [11, 4]]).flat.List, (1.0, 0.0, 2.0, 1.0), 'solve(LU, mat) exact';
+    is-deeply matmul(@A, inv($f-lu)).flat.List, (1.0, 0.0, 0.0, 1.0), 'A * inv(LU) == I';
+
+    my $f-lu-fast = lu((@A.Seq), :fast);
+    is-approx det($f-lu-fast), -6e0, 1e-12, 'fast lu(Seq, :fast) det';
+    my $lu-sing = lu([[1, 2], [2, 4]]);
+    is det($lu-sing), 0, 'singular LU.det == 0';
+    throws-like { solve($lu-sing, [1, 2]) }, X::Math::Linalg::Singular, 'singular LU.solve throws Singular';
+    throws-like { solve($f-lu, [1, 2, 3]) }, X::Math::Linalg::DimensionMismatch, 'LU.solve 1D mismatch';
+    throws-like { solve($f-lu, [[1], [2], [3]]) }, X::Math::Linalg::DimensionMismatch, 'LU.solve 2D mismatch';
+
+    # 2. Cholesky factorization (matrix-compatible + Factorization)
+    my @SPD := shaped-f64([[4e0, 2e0], [2e0, 5e0]]);
+    my $chol = cholesky(@SPD);
+    isa-ok $chol, Cholesky, 'cholesky returns Cholesky';
+    does-ok $chol, Factorization, 'Cholesky does Factorization';
+    ok $chol.of =:= num64, 'Cholesky.of === num64';
+    is $chol.elems, 2, 'Cholesky.elems';
+    ok $chol.EXISTS-POS(1) && !$chol.EXISTS-POS(2), 'Cholesky.EXISTS-POS';
+    is-approx $chol[0][0], 2e0, 1e-12, 'Cholesky 1D row indexing';
+    is-approx ([+] $chol.flat), 5e0, 1e-12, 'Cholesky .iterator/.flat';
+    approx-mat(matmul($chol, adjoint($chol)), @SPD, 1e-12, 'Cholesky mm/matmul + adjoint reconstructs SPD');
+    approx-mat(matmul(Identity, $chol), $chol.L, 1e-12, 'Identity * Cholesky');
+    approx-mat(matmul($chol, Identity), $chol.L, 1e-12, 'Cholesky * Identity');
+    approx-mat($chol mm $chol, matmul($chol.L, $chol.L), 1e-12, 'Cholesky mm Cholesky');
+    approx-vec(matvec($chol, [1e0, 1e0]), [2e0, 3e0], 1e-12, 'matvec(Cholesky, x)');
+    is-approx det($chol), 16e0, 1e-12, 'det(Cholesky) == 16';
+    approx-vec(solve($chol, [8e0, 12e0]), [1e0, 2e0], 1e-12, 'solve(Cholesky, vec)');
+    approx-mat(solve($chol, [[8e0, 4e0], [12e0, 2e0]]), shaped-f64([[1e0, 1e0], [2e0, 0e0]]), 1e-12, 'solve(Cholesky, mat)');
+    approx-mat(matmul(@SPD, inv($chol)), eye(2, :fast), 1e-12, 'SPD * inv(Cholesky) == I');
+    throws-like { solve($chol, [1e0, 2e0, 3e0]) }, X::Math::Linalg::DimensionMismatch, 'Cholesky.solve 1D mismatch';
+    throws-like { solve($chol, [[1e0], [2e0], [3e0]]) }, X::Math::Linalg::DimensionMismatch, 'Cholesky.solve 2D mismatch';
+
+    # 3. QR factorization & least-squares .solve
+    my @M := shaped-f64([[1e0, 1e0], [1e0, 2e0], [1e0, 3e0]]);
+    my $qrf = qr(@M);
+    isa-ok $qrf, QR, 'qr returns QR';
+    is-deeply $qrf.shape, (3, 2), 'QR.shape';
+    ok $qrf.EXISTS-POS(1) && !$qrf.EXISTS-POS(2) && !$qrf[5].defined, 'QR bounds';
+    approx-vec(solve($qrf, [3e0, 5e0, 7e0]), [1e0, 2e0], 1e-11, 'solve(QR, vec) least squares');
+    approx-mat(solve($qrf, [[3e0, 1e0], [5e0, 1e0], [7e0, 1e0]]), shaped-f64([[1e0, 1e0], [2e0, 0e0]]), 1e-11, 'solve(QR, mat)');
+    throws-like { solve(qr([[1e0, 2e0, 3e0], [4e0, 5e0, 6e0]]), [1e0, 2e0]) },
+        X::Math::Linalg::DimensionMismatch, 'wide QR.solve throws DimensionMismatch';
+    throws-like { solve(qr([[1e0, 2e0], [2e0, 4e0]]), [1e0, 2e0]) },
+        X::Math::Linalg::Singular, 'rank-deficient QR.solve throws Singular';
+    is $qrf.elems, 2, 'QR.elems == 2';
+    throws-like { solve($qrf, [1e0, 2e0]) }, X::Math::Linalg::DimensionMismatch, 'QR.solve 1D mismatch';
+    throws-like { solve($qrf, [[1e0], [2e0]]) }, X::Math::Linalg::DimensionMismatch, 'QR.solve 2D mismatch';
+
+    # 4. SVD factorization, .rank, .cond, .V, & pseudoinverse .solve
+    my $svdf = svd(@M);
+    isa-ok $svdf, SVD, 'svd returns SVD';
+    is-deeply $svdf.shape, (3, 2), 'SVD.shape';
+    ok $svdf.EXISTS-POS(2) && !$svdf.EXISTS-POS(3) && !$svdf[9].defined, 'SVD bounds';
+    is $svdf.elems, 3, 'SVD.elems == 3';
+    is $svdf.rank, 2, 'SVD.rank == 2 on full-rank 3x2';
+    throws-like { solve($svdf, [1e0, 2e0]) }, X::Math::Linalg::DimensionMismatch, 'SVD.solve 1D mismatch';
+    throws-like { solve($svdf, [[1e0], [2e0]]) }, X::Math::Linalg::DimensionMismatch, 'SVD.solve 2D mismatch';
+    ok $svdf.cond > 1e0 && $svdf.cond < 100e0, 'SVD.cond finite on full-rank';
+    approx-mat(matmul($svdf.Vt, $svdf.V), eye(2, :fast), 1e-11, 'SVD: Vt * V == I');
+    approx-vec(solve($svdf, [3e0, 5e0, 7e0]), [1e0, 2e0], 1e-11, 'solve(SVD, vec) least squares');
+    approx-mat(solve($svdf, [[3e0, 1e0], [5e0, 1e0], [7e0, 1e0]]), shaped-f64([[1e0, 1e0], [2e0, 0e0]]), 1e-11, 'solve(SVD, mat)');
+    my $svd-sing = svd([[1e0, 2e0], [2e0, 4e0]]);
+    is $svd-sing.rank, 1, 'rank-1 matrix has SVD.rank == 1';
+    is svd([[1e0, 0e0], [0e0, 0e0]]).cond, Inf, 'exact-zero singular value gives SVD.cond == Inf';
+    approx-vec(solve($svd-sing, [5e0, 10e0]), [1e0, 2e0], 1e-11, 'SVD.solve minimum-norm pseudoinverse on rank-deficient matrix');
+
+    # 5. Eigen factorization
+    my $eig = eigh(@SPD);
+    isa-ok $eig, Eigen, 'eigh returns Eigen';
+    is $eig.elems, 2, 'Eigen.elems == 2';
+    is-deeply $eig.shape, (2, 2), 'Eigen.shape';
+    throws-like { solve($eig, [1e0, 2e0, 3e0]) }, X::Math::Linalg::DimensionMismatch, 'Eigen.solve 1D mismatch';
+    throws-like { solve($eig, [[1e0], [2e0], [3e0]]) }, X::Math::Linalg::DimensionMismatch, 'Eigen.solve 2D mismatch';
+    throws-like { solve(eigh([[1e0, 0e0], [0e0, 0e0]]), [1e0, 1e0]) }, X::Math::Linalg::Singular, 'singular Eigen.solve throws Singular';
+    ok $eig.EXISTS-POS(1) && !$eig.EXISTS-POS(2) && !$eig[5].defined, 'Eigen bounds';
+    is-approx det($eig), 16e0, 1e-11, 'det(Eigen) == product of eigenvalues';
+    approx-vec(solve($eig, [8e0, 12e0]), [1e0, 2e0], 1e-11, 'solve(Eigen, vec)');
+    approx-mat(solve($eig, [[8e0, 4e0], [12e0, 2e0]]), shaped-f64([[1e0, 1e0], [2e0, 0e0]]), 1e-11, 'solve(Eigen, mat)');
+};
+
+subtest 'Full Complex & Hermitian Linear Algebra (exact + fast BLAS/LAPACK/PureRaku)' => {
+    plan 59;
+
+    my @z1 = [1 + 2i, 3 - 1i];
+    my @z2 = [4 + 0i, 5 - 1i];
+
+    # 1. Sesquilinear inner product & Hermitian 2-norm: dot(z, z) == norm(z)^2
+    is dot(@z1, @z2), (20 - 6i), 'exact Complex dot: conj(1+2i)*4 + conj(3-i)*(5-i) == 20-6i';
+    my $zf-dot = dot(@z1, @z2, :fast);
+    is-approx ($zf-dot - (20 - 6i)).abs, 0e0, 1e-12, 'fast zdotc matches exact Complex dot';
+    my $zn = norm(@z1);
+    isa-ok $zn, Num, 'norm(Complex) returns Real Num';
+    is-approx $zn * $zn, dot(@z1, @z1, :fast).re, 1e-12, 'norm(z)^2 == dot(z, z)';
+    is dot([<1+2i>, <3+0i>], [1, 1]), (4 - 2i), 'ComplexStr allomorph narrows in exact dot';
+
+    # 2. Complex matvec, matmul, transpose vs adjoint
+    my @ZA := shaped-cx([[1 + 1i, 2 - 1i], [0 + 2i, 3 + 0i]]);
+    my @ZB := shaped-cx([[2 + 0i, 1 - 1i], [1 + 1i, 4 + 2i]]);
+    my @mv-ex   := matvec(@ZA, @z1);
+    my @mv-fast := matvec(@ZA, @z1, :fast);
+    ok @mv-ex.of =:= Complex && @mv-fast.of =:= Complex, 'Complex matvec returns Array[Complex]';
+    approx-vec(@mv-ex, @mv-fast, 1e-12, 'Complex exact vs fast zgemv match');
+
+    my @mm-ex   := matmul(@ZA, @ZB);
+    my @mm-fast := matmul(@ZA, @ZB, :fast);
+    ok @mm-ex.of =:= Complex && @mm-fast.of =:= Complex, 'Complex matmul returns Array[Complex]';
+    approx-mat(@mm-ex, @mm-fast, 1e-12, 'Complex exact vs fast zgemm match');
+
+    my @ZAt := transpose(@ZA, :fast);
+    my @ZAh := adjoint(@ZA, :fast);
+    is @ZAt[0;1], (0 + 2i), 'Complex transpose preserves sign of imaginary part';
+    is @ZAh[0;1], (0 - 2i), 'Complex adjoint conjugates imaginary part';
+
+    # 3. Complex det, solve (1D & 2D), inv
+    my $zdet-ex   = det(@ZA);
+    my $zdet-fast = det(@ZA, :fast);
+    is-approx ($zdet-ex - $zdet-fast).abs, 0e0, 1e-12, 'Complex exact vs fast zdet match';
+    is-approx det([[1 + 1i, 2 + 2i], [2 + 2i, 4 + 4i]], :fast).abs, 0e0, 1e-12, 'Complex singular zdet == 0';
+
+    my @zsol1 := solve(@ZA, @z1, :fast);
+    approx-vec(matvec(@ZA, @zsol1, :fast), @z1, 1e-11, 'Complex 1D fast zsolve: A * x == b');
+    my @zsol2 := solve(@ZA, @ZB, :fast);
+    approx-mat(matmul(@ZA, @zsol2, :fast), @ZB, 1e-11, 'Complex 2D fast zsolve: A * X == B');
+    my @zinv := inv(@ZA, :fast);
+    approx-mat(matmul(@ZA, @zinv, :fast), eye(2, :of(Complex)), 1e-11, 'Complex fast zinv: A * inv(A) == I');
+
+    # 4. Hermitian Positive Definite Cholesky: H = L * L^H
+    my @HPD := shaped-cx([[4 + 0i, 1 - 1i], [1 + 1i, 3 + 0i]]);
+    my $zchol = cholesky(@HPD);
+    ok $zchol.of =:= Complex, 'Complex cholesky returns Cholesky of Array[Complex]';
+    approx-mat(matmul($zchol.L, $zchol.U, :fast), @HPD, 1e-11, 'Hermitian Cholesky: L * L^H == HPD');
+    approx-vec(matvec(@HPD, solve($zchol, @z1), :fast), @z1, 1e-11, 'Hermitian Cholesky.solve');
+    throws-like { cholesky([[4 + 1i, 0], [0, 2]]) }, X::Math::Linalg::NotPositiveDefinite,
+        'cholesky rejects non-real diagonal on Complex matrix';
+
+    # 5. Complex QR (tall & wide), Complex SVD (tall & wide), and Hermitian eigh
+    my @ZM-tall := shaped-cx([[1 + 1i, 2], [3, 4 - 1i], [0 + 2i, 1 + 1i]]);
+    my ($zQ, $zR) = qr(@ZM-tall);
+    approx-mat(matmul($zQ, $zR, :fast), @ZM-tall, 1e-11, 'Complex tall QR: Q * R == M');
+    approx-mat(matmul(adjoint($zQ), $zQ, :fast), eye(2, :of(Complex)), 1e-11, 'Complex QR: Q^H * Q == I');
+
+    my ($zU, $zS, $zVt) = svd(@ZM-tall);
+    my @zSmat := shaped-cx([[$zS[0].Complex, 0i], [0i, $zS[1].Complex]]);
+    approx-mat(matmul(matmul($zU, @zSmat, :fast), $zVt, :fast), @ZM-tall, 1e-10, 'Complex tall SVD: U * S * Vt == M');
+
+    my @ZM-wide := adjoint(@ZM-tall);
+    my ($wU, $wS, $wVt) = svd(@ZM-wide);
+    my @wSmat := shaped-cx([[$wS[0].Complex, 0i], [0i, $wS[1].Complex]]);
+    approx-mat(matmul(matmul($wU, @wSmat, :fast), $wVt, :fast), @ZM-wide, 1e-10, 'Complex wide SVD: U * S * Vt == M');
+
+    my @HM := shaped-cx([[2 + 0i, 1 - 1i], [1 + 1i, 3 + 0i]]);
+    my ($hw, $hV) = eigh(@HM);
+    approx-vec($hw, [1e0, 4e0], 1e-11, 'Hermitian eigh eigenvalues == [1, 4]');
+    my @hWmat := shaped-cx([[$hw[0].Complex, 0i], [0i, $hw[1].Complex]]);
+    approx-mat(matmul($hV, matmul(@hWmat, adjoint($hV), :fast), :fast), @HM, 1e-11,
+        'Hermitian eigh: V * diag(w) * V^H == H');
+    throws-like { eigh([[2 + 0i, 1 + 2i], [1 + 1i, 3 + 0i]]) }, X::Math::Linalg::NotSymmetric,
+        'Hermitian eigh rejects non-Hermitian Complex matrix';
+
+    # 3x3 Complex HPD Cholesky (exercises k < j inner loop) & 3x3 Hermitian eigh with descending diagonal
+    my @HPD3 := shaped-cx([
+        [9 + 0i,  1 - 1i,  0 + 1i],
+        [1 + 1i,  6 + 0i,  1 - 1i],
+        [0 - 1i,  1 + 1i,  3 + 0i],
+    ]);
+    my $zchol3 = cholesky(@HPD3);
+    approx-mat(matmul($zchol3.L, $zchol3.U, :fast), @HPD3, 1e-10, '3x3 Hermitian Cholesky: L * L^H == HPD3');
+
+    my ($hw3, $hV3) = eigh(@HPD3);
+    ok $hw3[0] <= $hw3[1] <= $hw3[2], '3x3 Hermitian eigh eigenvalues sorted ascending';
+    my @hW3 := shaped-cx([[$hw3[0].Complex, 0i, 0i], [0i, $hw3[1].Complex, 0i], [0i, 0i, $hw3[2].Complex]]);
+    approx-mat(matmul($hV3, matmul(@hW3, adjoint($hV3), :fast), :fast), @HPD3, 1e-10, '3x3 Hermitian eigh reconstructs HPD3');
+
+    # Zero-norm column Complex QR
+    my @ZZero := shaped-cx([[0i, 1 + 1i], [0i, 0i]]);
+    my ($zzQ, $zzR) = qr(@ZZero);
+    approx-mat(matmul($zzQ, $zzR, :fast), @ZZero, 1e-11, 'Complex QR with zero-norm column reconstructs matrix');
+
+    # Complex Identity fast copies, Bool in Complex, and Complex error paths
+    approx-mat(matmul(Identity, @ZA, :fast), @ZA, 1e-12, 'matmul(Identity, Complex, :fast)');
+    approx-vec(matvec(Identity, @z1, :fast), @z1, 1e-12, 'matvec(Identity, Complex, :fast)');
+    is dot([True, False], [1 + 2i, 3 + 4i], :fast), (1 + 2i), 'fast Complex dot coerces Bool';
+    throws-like { dot([1 + 1i, Complex], [1, 2], :fast) }, X::Math::Linalg::InvalidArgument, 'Complex fast rejects NA';
+    throws-like { dot(['bad', 1 + 1i], [1, 2], :fast) }, X::Math::Linalg::InvalidArgument, 'Complex fast rejects Str';
+    throws-like { dot(1..*, [1 + 1i], :fast) }, X::Math::Linalg::InvalidArgument, 'Complex fast rejects lazy';
+    throws-like { dot([], [1 + 1i], :fast) }, X::Math::Linalg::InvalidArgument, 'Complex fast rejects empty';
+    throws-like { solve([[1 + 1i, 2 + 2i], [2 + 2i, 4 + 4i]], [1 + 0i, 2 + 0i], :fast) }, X::Math::Linalg::Singular, 'Complex 1D singular zsolve';
+    throws-like { solve([[1 + 1i, 2 + 2i], [2 + 2i, 4 + 4i]], [[1 + 0i], [2 + 0i]], :fast) }, X::Math::Linalg::Singular, 'Complex 2D singular zsolve';
+    throws-like { inv([[1 + 1i, 2 + 2i], [2 + 2i, 4 + 4i]], :fast) }, X::Math::Linalg::Singular, 'Complex singular zinv';
+};
+
+subtest 'Seq forwarding, MatrixBuffer Hermitian static skip, and edge cases' => {
+    plan 32;
+
+    my $vseq = (1, 2).Seq;
+    my $mseq = ([3, 1], [1, 2]).Seq;
+    is dot([3, 4], $vseq), 11, 'dot(Vec, Seq)';
+    is-deeply matvec($mseq, $vseq).flat.List, (5, 5), 'matvec(Seq, Vec)';
+    is-deeply matvec([[3, 1], [1, 2]], $vseq).flat.List, (5, 5), 'matvec(Mat, Seq)';
+    is-deeply matvec(Identity, $vseq).flat.List, (1, 2), 'matvec(Identity, Seq)';
+    is-deeply matmul($mseq, [[1, 0], [0, 1]]).flat.List, (3, 1, 1, 2), 'matmul(Seq, Mat)';
+    is-deeply matmul([[1, 0], [0, 1]], $mseq).flat.List, (3, 1, 1, 2), 'matmul(Mat, Seq)';
+    is-deeply matmul($mseq, $mseq).flat.List, (10, 5, 5, 5), 'matmul(Seq, Seq)';
+    is-deeply solve($mseq, [5, 5]).flat.List, (1.0, 2.0), 'solve(Seq, Vec)';
+    is-deeply solve([[3, 1], [1, 2]], $vseq).flat.List, (0.0, 1.0), 'solve(Mat, Seq)';
+
+    # MatrixBuffer with is-hermitian == True statically skips O(n^2) symmetry check in eigh
+    my $hm = TypedMat[Num].new(grid => [[4e0, 999e0], [1e0, 4e0]], :hermitian);
+    my $heig = eigh($hm);
+    approx-vec($heig.values, [3e0, 5e0], 1e-12, 'MatrixBuffer.is-hermitian statically skips symmetry check');
+
+    throws-like { dot(1..*, [1, 2]) }, X::Math::Linalg::InvalidArgument, 'exact dot rejects lazy 1..*';
+    is-approx norm($vseq), sqrt(5e0), 1e-12, 'norm(Seq)';
+    is-deeply matvec($mseq, [1, 2]).flat.List, (5, 5), 'matvec(Seq, PositionalVec)';
+    is-deeply transpose($mseq).flat.List, (3, 1, 1, 2), 'transpose(Seq)';
+    ok adjoint(Identity) === Identity, 'adjoint(Identity) === Identity';
+    is-deeply adjoint($mseq).flat.List, (3, 1, 1, 2), 'adjoint(Seq)';
+    is-deeply solve($mseq, [[5], [5]]).flat.List, (1.0, 2.0), 'solve(Seq, Mat)';
+    is-deeply solve($mseq, $vseq).flat.List, (0.0, 1.0), 'solve(Seq, Seq)';
+    is-deeply inv($mseq).flat.List, (0.4, -0.2, -0.2, 0.6), 'inv(Seq)';
+    my $spd-seq = ([4e0, 2e0], [2e0, 5e0]).Seq;
+    isa-ok cholesky($spd-seq), Cholesky, 'cholesky(Seq)';
+    isa-ok qr($spd-seq), QR, 'qr(Seq)';
+    isa-ok svd($spd-seq), SVD, 'svd(Seq)';
+    isa-ok eigh($spd-seq), Eigen, 'eigh(Seq)';
+
+    my $ch = cholesky([[4e0, 2e0], [2e0, 5e0]]);
+    ok matmul(Identity, Identity) === Identity, 'matmul(Identity, Identity) === Identity';
+    ok ([mm] (Identity,)) === Identity, '1-arg [mm] (Identity,) === Identity';
+    ok ([mm] ($ch,)) === $ch, '1-arg [mm] (Cholesky,) === Cholesky';
+    is-deeply matmul($ch).shape, (2, 2), '1-arg matmul(Cholesky)';
+    is-deeply matmul([[1e0, 0e0], [0e0, 1e0]], $ch).shape, (2, 2), 'matmul(Mat, Cholesky)';
+    is-deeply ($ch mm [[1e0, 0e0], [0e0, 1e0]]).shape, (2, 2), 'Cholesky mm Mat';
+    is-deeply ([[1e0, 0e0], [0e0, 1e0]] mm $ch).shape, (2, 2), 'Mat mm Cholesky';
+    is-deeply matmul($ch, $ch).shape, (2, 2), 'matmul(Cholesky, Cholesky)';
+};

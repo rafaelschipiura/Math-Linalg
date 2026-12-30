@@ -1,0 +1,333 @@
+use v6.d;
+use Test;
+use NativeCall;
+use lib $*PROGRAM.parent.add('lib');
+use Test::Linalg;
+use Math::Linalg;
+use Math::Linalg::Buffer;
+use Math::Linalg::Exact;
+use Math::Linalg::Exception;
+use Math::Linalg::Kernel;
+
+plan 26;
+
+# Mock zero-copy immutable vector and matrix implementing ContiguousBuffer
+class MockVec does ContiguousBuffer {
+    has CArray[num64] $.buf is required;
+    has Int:D $.len is required;
+    method linalg-carray(--> CArray[num64]) { $!buf }
+    method shape(--> List:D) { ($!len,) }
+    method from-linalg-carray(CArray[num64] $data, List:D $shape) {
+        MockVec.new(buf => $data, len => $shape[0].Int)
+    }
+    method snapshot(--> List:D) { (^$!len).map({ $!buf[$_] }).List }
+}
+
+class MockMat does ContiguousBuffer {
+    has CArray[num64] $.buf is required;
+    has Int:D $.rows is required;
+    has Int:D $.cols is required;
+    method linalg-carray(--> CArray[num64]) { $!buf }
+    method shape(--> List:D) { ($!rows, $!cols) }
+    method from-linalg-carray(CArray[num64] $data, List:D $shape) {
+        MockMat.new(buf => $data, rows => $shape[0].Int, cols => $shape[1].Int)
+    }
+    method snapshot(--> List:D) { (^($!rows * $!cols)).map({ $!buf[$_] }).List }
+}
+
+class ZeroShapedMat {
+    method shape(--> List:D) { (0, 2) }
+}
+
+# Non-F-contiguous (e.g. strided slice, row-major :order<C>, or bitmask-active) ContiguousBuffer mocks
+class MockStridedVec does ContiguousBuffer {
+    has @.items is required;
+    method is-f-contiguous(--> Bool:D) { False }
+    method linalg-carray(--> CArray[num64]) { CArray[num64] }
+    method shape(--> List:D) { (@!items.elems,) }
+    method AT-POS(Int:D $i) { @!items[$i] }
+    method from-linalg-carray(CArray[num64] $data, List:D $shape) {
+        my int $n = $shape[0].Int;
+        MockVec.new(buf => $data, len => $n)
+    }
+}
+
+class MockRowMajorMat does ContiguousBuffer {
+    has @.grid is required;
+    method is-f-contiguous(--> Bool:D) { False }
+    method linalg-carray(--> CArray[num64]) { CArray[num64] }
+    method shape(--> List:D) { (@!grid.elems, @!grid[0].elems) }
+    method AT-POS(Int:D $r, Int:D $c) { @!grid[$r][$c] }
+    method from-linalg-carray(CArray[num64] $data, List:D $shape) {
+        MockMat.new(buf => $data, rows => $shape[0].Int, cols => $shape[1].Int)
+    }
+}
+
+class FailingBackend is PureRakuBackend {
+    method name(--> Str:D) { 'failing-mock' }
+    method qr(int $m, int $n, CArray[num64] $A, CArray[num64] $Q, CArray[num64] $R --> int) { -1 }
+    method svd(int $m, int $n, CArray[num64] $A, CArray[num64] $U, CArray[num64] $S, CArray[num64] $Vt --> int) { 2 }
+    method eigh(int $n, CArray[num64] $A, CArray[num64] $W, CArray[num64] $V --> int) { 3 }
+    method zqr(int $m, int $n, CArray[num64] $A, CArray[num64] $Q, CArray[num64] $R --> int) { -1 }
+    method zsvd(int $m, int $n, CArray[num64] $A, CArray[num64] $U, CArray[num64] $S, CArray[num64] $Vt --> int) { 2 }
+    method zeigh(int $n, CArray[num64] $A, CArray[num64] $W, CArray[num64] $V --> int) { 3 }
+}
+
+# Minimal unordered-field symbolic expression mock implementing AlgebraicScalar
+# (verifying forward-compatibility of Math::Linalg::Exact with future Math::Symbolic expressions).
+class MockSym does AlgebraicScalar {
+    has Str:D $.expr is required;
+    method alg-coerce($val --> MockSym:D) {
+        $val ~~ MockSym ?? $val !! MockSym.new(expr => ~$val)
+    }
+    method alg-is-zero(--> Bool:D) { $!expr eq '0' }
+    method alg-neg(--> MockSym:D)  { MockSym.new(expr => $!expr eq '0' ?? '0' !! "-$!expr") }
+    method alg-add($o --> MockSym:D) {
+        my $b = self.alg-coerce($o);
+        return $b   if $!expr eq '0';
+        return self if $b.expr eq '0';
+        MockSym.new(expr => "($!expr+{$b.expr})")
+    }
+    method alg-sub($o --> MockSym:D) {
+        my $b = self.alg-coerce($o);
+        return MockSym.new(expr => '0') if $!expr eq $b.expr;
+        return self if $b.expr eq '0';
+        return $b.alg-neg if $!expr eq '0';
+        MockSym.new(expr => "($!expr-{$b.expr})")
+    }
+    method alg-mul($o --> MockSym:D) {
+        my $b = self.alg-coerce($o);
+        return MockSym.new(expr => '0') if $!expr eq '0' || $b.expr eq '0';
+        return $b   if $!expr eq '1';
+        return self if $b.expr eq '1';
+        MockSym.new(expr => "($!expr*{$b.expr})")
+    }
+    method alg-div($o --> MockSym:D) {
+        my $b = self.alg-coerce($o);
+        return MockSym.new(expr => '0') if $!expr eq '0';
+        return MockSym.new(expr => '1') if $!expr eq $b.expr;
+        return self if $b.expr eq '1';
+        MockSym.new(expr => "($!expr/{$b.expr})")
+    }
+}
+
+# 1. Structured typed exceptions
+throws-like { dot([1, 2], [1, 2, 3]) }, X::Math::Linalg::DimensionMismatch,
+    'dot throws X::Math::Linalg::DimensionMismatch';
+throws-like { matmul([[1, 2], [3, 4]], [[1, 2], [3, 4], [5, 6]]) }, X::Math::Linalg::DimensionMismatch,
+    'matmul (2x2) * (3x2) throws X::Math::Linalg::DimensionMismatch';
+throws-like { matmul([1, 2], [1, 2]) }, X::Multi::NoMatch,
+    'matmul on 1D vector rejected by Raku multi-dispatch (X::Multi::NoMatch)';
+throws-like { det([[1, 2, 3], [4, 5, 6]]) }, X::Math::Linalg::DimensionMismatch,
+    'non-square det throws X::Math::Linalg::DimensionMismatch';
+throws-like { solve([[1, 2], [2, 4]], [1, 2]) }, X::Math::Linalg::Singular,
+    'singular solve throws X::Math::Linalg::Singular';
+throws-like { inv([[1, 2], [2, 4]]) }, X::Math::Linalg::Singular,
+    'singular inv throws X::Math::Linalg::Singular';
+throws-like { cholesky([[1, 2], [2, 1]]) }, X::Math::Linalg::NotPositiveDefinite,
+    'non-SPD cholesky throws X::Math::Linalg::NotPositiveDefinite';
+throws-like { eigh([[1, 99], [2, 3]]) }, X::Math::Linalg::NotSymmetric,
+    'asymmetric eigh throws X::Math::Linalg::NotSymmetric';
+throws-like { norm([]) }, X::Math::Linalg::InvalidArgument,
+    'empty vector throws X::Math::Linalg::InvalidArgument';
+throws-like { dot([1, Num], [1, 2]) }, X::Math::Linalg::InvalidArgument,
+    'undefined TypeObject NA throws X::Math::Linalg::InvalidArgument';
+throws-like { dot(['a', 'b'], [1, 2]) }, X::Math::Linalg::InvalidArgument,
+    'unencoded Str throws X::Math::Linalg::InvalidArgument';
+
+# 2. eigh(:!check-symmetric) lower-triangle parity
+my @Asym = [[4, 999], [1, 4]];
+my (@w, @V) := eigh(@Asym, :!check-symmetric);
+approx-vec(@w, [3e0, 5e0], 1e-12, 'eigh(:!check-symmetric) reads lower triangle consistently');
+
+# 3. Zero-copy ContiguousBuffer non-mutation & type preservation
+my $mbuf = CArray[num64].new(4e0, 2e0, 2e0, 3e0);
+my $vbuf = CArray[num64].new(8e0, 7e0);
+my $M = MockMat.new(buf => $mbuf, rows => 2, cols => 2);
+my $v = MockVec.new(buf => $vbuf, len => 2);
+my $orig-m = $M.snapshot;
+my $orig-v = $v.snapshot;
+
+is-approx det($M), 8e0, 1e-12, 'zero-copy det(MockMat)';
+is-deeply $M.snapshot, $orig-m, 'det did NOT mutate zero-copy MockMat buffer';
+
+my $Minv = inv($M);
+isa-ok $Minv, MockMat, 'inv preserves ContiguousBuffer container type';
+is-deeply $M.snapshot, $orig-m, 'inv did NOT mutate zero-copy MockMat buffer';
+
+my $L = cholesky($M);
+isa-ok $L, Cholesky, 'cholesky returns typed Cholesky factorization';
+isa-ok $L.L, MockMat, 'Cholesky.L preserves ContiguousBuffer container type';
+is-deeply $M.snapshot, $orig-m, 'cholesky did NOT mutate zero-copy MockMat buffer';
+
+my $sol = solve($M, $v);
+isa-ok $sol, MockVec, 'solve preserves 1D ContiguousBuffer container type';
+is-deeply $M.snapshot, $orig-m, 'solve did NOT mutate zero-copy MockMat buffer';
+is-deeply $v.snapshot, $orig-v, 'solve did NOT mutate zero-copy MockVec buffer';
+is-approx $sol.buf[0], 1.25e0, 1e-12, 'zero-copy solve x[0]';
+is-approx $sol.buf[1], 1.5e0,  1e-12, 'zero-copy solve x[1]';
+
+# 4. Comprehensive exact + fast validation, error messages, and zero-copy edge cases
+subtest 'Comprehensive input validation, fast-path errors, and ContiguousBuffer contracts' => {
+    plan 73;
+
+    throws-like { dot([1, 2], [1, 2, 3]) }, X::Math::Linalg::DimensionMismatch,
+        message => /'Dimension mismatch in dot'/, 'DimensionMismatch.message';
+    throws-like { solve([[1, 2], [2, 4]], [1, 2]) }, X::Math::Linalg::Singular,
+        message => /'Singular matrix in solve'/, 'Singular.message';
+    throws-like { cholesky([[1, 2], [2, 1]]) }, X::Math::Linalg::NotPositiveDefinite,
+        message => /'not positive-definite in cholesky'/, 'NotPositiveDefinite.message';
+    throws-like { eigh([[1, 99], [2, 3]]) }, X::Math::Linalg::NotSymmetric,
+        message => /'not symmetric in eigh'/, 'NotSymmetric.message';
+    throws-like { eye(0) }, X::Multi::NoMatch,
+        'eye(0) rejected by PositiveInt subset dispatch';
+    throws-like { eye(-2, :fast) }, X::Multi::NoMatch,
+        'eye(-2, :fast) rejected by PositiveInt subset dispatch';
+
+    throws-like { dot([], [1]) }, X::Math::Linalg::InvalidArgument,
+        'exact dot([], [1]) throws InvalidArgument';
+    throws-like { dot([], [1], :fast) }, X::Math::Linalg::InvalidArgument,
+        'fast dot([], [1], :fast) throws InvalidArgument';
+    throws-like { dot([1, Num], [1, 2], :fast) }, X::Math::Linalg::InvalidArgument,
+        'fast dot rejects undefined NA';
+    throws-like { dot(['a', 'b'], [1, 2], :fast) }, X::Math::Linalg::InvalidArgument,
+        'fast dot rejects non-numeric Str';
+    is-approx dot([True, False, True], [10e0, 20e0, 30e0]), 40e0, 1e-12,
+        'fast coerce-num64 coerces Bool to 1e0/0e0';
+
+    throws-like { det([]) }, X::Multi::NoMatch,
+        'det([]) rejected by MatrixInput dispatch';
+    throws-like { norm([], :ord(-1)) }, X::Math::Linalg::InvalidArgument,
+        message => /'Invalid argument in norm'/, 'InvalidArgument.message formats cleanly';
+    throws-like { det([[], []]) }, X::Math::Linalg::InvalidArgument,
+        'exact det([[], []]) throws InvalidArgument';
+    throws-like { det([[], []], :fast) }, X::Math::Linalg::InvalidArgument,
+        'fast det([[], []], :fast) throws InvalidArgument';
+    throws-like { det([[1, 2], [3]]) }, X::Math::Linalg::InvalidArgument,
+        'exact ragged matrix throws InvalidArgument';
+    throws-like { det([[1, 2], [3]], :fast) }, X::Math::Linalg::InvalidArgument,
+        'fast ragged matrix throws InvalidArgument';
+    throws-like { matmul([1, 2], [1, 2], :fast) }, X::Multi::NoMatch,
+        'fast matmul on 1D Positional rejected by MatrixInput dispatch';
+    throws-like { det(42) }, X::Multi::NoMatch,
+        'det(42) scalar rejected by MatrixInput dispatch';
+    throws-like { det([[1, 2], 42]) }, X::Math::Linalg::InvalidArgument,
+        'non-Positional row inside 2D array throws InvalidArgument';
+    throws-like { det(ZeroShapedMat.new) }, X::Math::Linalg::InvalidArgument,
+        'exact zero-extent shaped matrix throws InvalidArgument';
+    throws-like { det(ZeroShapedMat.new, :fast) }, X::Math::Linalg::InvalidArgument,
+        'fast zero-extent shaped matrix throws InvalidArgument';
+
+    throws-like { det([[1, 2, 3], [4, 5, 6]], :fast) }, X::Math::Linalg::DimensionMismatch,
+        'fast non-square det throws DimensionMismatch';
+    throws-like { dot([1e0, 2e0], [1e0, 2e0, 3e0]) }, X::Math::Linalg::DimensionMismatch,
+        'fast dot throws DimensionMismatch';
+    throws-like { matvec([[1, 2], [3, 4]], [1, 2, 3]) }, X::Math::Linalg::DimensionMismatch,
+        'exact matvec throws DimensionMismatch';
+    throws-like { matvec([[1e0, 2e0], [3e0, 4e0]], [1e0, 2e0, 3e0]) }, X::Math::Linalg::DimensionMismatch,
+        'fast matvec throws DimensionMismatch';
+    throws-like { matmul([[1e0, 2e0], [3e0, 4e0]], [[1e0, 2e0], [3e0, 4e0], [5e0, 6e0]]) }, X::Math::Linalg::DimensionMismatch,
+        'fast matmul throws DimensionMismatch';
+    throws-like { solve([[1, 2, 3], [4, 5, 6]], [1, 2]) }, X::Math::Linalg::DimensionMismatch,
+        'exact non-square solve throws DimensionMismatch';
+    throws-like { inv([[1, 2, 3], [4, 5, 6]]) }, X::Math::Linalg::DimensionMismatch,
+        'exact non-square inv throws DimensionMismatch';
+    throws-like { solve([[3, 1], [1, 2]], [9, 8, 7]) }, X::Math::Linalg::DimensionMismatch,
+        'exact 1D solve length mismatch throws DimensionMismatch';
+    throws-like { solve([[3e0, 1e0], [1e0, 2e0]], [9e0, 8e0, 7e0]) }, X::Math::Linalg::DimensionMismatch,
+        'fast 1D solve length mismatch throws DimensionMismatch';
+    throws-like { solve([[3, 1], [1, 2]], [[9], [8], [7]]) }, X::Math::Linalg::DimensionMismatch,
+        'exact 2D solve row mismatch throws DimensionMismatch';
+    throws-like { solve([[3e0, 1e0], [1e0, 2e0]], [[9e0], [8e0], [7e0]]) }, X::Math::Linalg::DimensionMismatch,
+        'fast 2D solve row mismatch throws DimensionMismatch';
+
+    throws-like { solve([[1e0, 2e0], [2e0, 4e0]], [1e0, 2e0]) }, X::Math::Linalg::Singular,
+        'fast owned 1D solve singular throws Singular';
+    throws-like { solve([[1e0, 2e0], [2e0, 4e0]], [[1e0], [2e0]]) }, X::Math::Linalg::Singular,
+        'fast owned 2D solve singular throws Singular';
+    throws-like { inv([[1e0, 2e0], [2e0, 4e0]]) }, X::Math::Linalg::Singular,
+        'fast owned inv singular throws Singular';
+
+    throws-like { norm(CArray[num64].new(1e0, 2e0)) }, X::Multi::NoMatch,
+        'raw CArray[num64] without shape rejected by VectorInput dispatch';
+    throws-like { norm($M) }, X::Multi::NoMatch,
+        '2D ContiguousMat2D rejected by 1D VectorInput dispatch';
+    throws-like { det($v) }, X::Multi::NoMatch,
+        '1D ContiguousVec1D rejected by 2D MatrixInput dispatch';
+
+    my $sol2d = solve($M, $M);
+    isa-ok $sol2d, MockMat, '2D ContiguousBuffer solve returns MockMat';
+    is-approx $sol2d.buf[0], 1e0, 1e-12, '2D ContiguousBuffer solve(M, M) == I [0,0]';
+    is-approx $sol2d.buf[3], 1e0, 1e-12, '2D ContiguousBuffer solve(M, M) == I [1,1]';
+
+    my $SingM   = MockMat.new(buf => CArray[num64].new(1e0, 2e0, 2e0, 4e0), rows => 2, cols => 2);
+    my $NonSpdM = MockMat.new(buf => CArray[num64].new(1e0, 2e0, 2e0, 1e0), rows => 2, cols => 2);
+    throws-like { solve($SingM, $v) }, X::Math::Linalg::Singular,
+        'zero-copy 1D solve singular throws Singular';
+    throws-like { solve($SingM, $M) }, X::Math::Linalg::Singular,
+        'zero-copy 2D solve singular throws Singular';
+    throws-like { inv($SingM) }, X::Math::Linalg::Singular,
+        'zero-copy inv singular throws Singular';
+    throws-like { cholesky($NonSpdM) }, X::Math::Linalg::NotPositiveDefinite,
+        'zero-copy cholesky non-SPD throws NotPositiveDefinite';
+
+    my $id-v = matvec(Identity, $v);
+    isa-ok $id-v, MockVec, 'matvec(Identity, MockVec) preserves MockVec';
+    my $id-m = matmul(Identity, $M);
+    isa-ok $id-m, MockMat, 'matmul(Identity, MockMat) preserves MockMat';
+
+    # Non-F-contiguous (strided / row-major / NA-masked) ContiguousBuffer fallback contract
+    my $sv = MockStridedVec.new(items => [9e0, 8e0]);
+    my $rm = MockRowMajorMat.new(grid => [[3e0, 1e0], [1e0, 2e0]]);
+    is-approx det($rm), 5e0, 1e-12, 'non-F-contiguous ContiguousBuffer falls back to AT-POS accurately';
+    my $rm-sol = solve($rm, $sv);
+    isa-ok $rm-sol, MockVec, 'non-F-contiguous solve preserves ContiguousBuffer return protocol';
+    is-approx $rm-sol.buf[0], 2e0, 1e-12, 'non-F-contiguous solve value [0]';
+    is-approx $rm-sol.buf[1], 3e0, 1e-12, 'non-F-contiguous solve value [1]';
+    my $na-vec = MockStridedVec.new(items => [1e0, Num]);
+    throws-like { norm($na-vec) }, X::Math::Linalg::InvalidArgument,
+        'non-F-contiguous ContiguousBuffer surfaces masked NA cleanly via AT-POS';
+
+    throws-like { my $*LINALG-BACKEND = FailingBackend.new; qr([[1e0, 0e0], [0e0, 1e0]]) },
+        X::Math::Linalg::InvalidArgument, 'qr propagates non-zero backend info as InvalidArgument';
+    throws-like { my $*LINALG-BACKEND = FailingBackend.new; svd([[1e0, 0e0], [0e0, 1e0]]) },
+        X::Math::Linalg::InvalidArgument, 'svd propagates non-zero backend info as InvalidArgument';
+    throws-like { my $*LINALG-BACKEND = FailingBackend.new; eigh([[1e0, 0e0], [0e0, 1e0]]) },
+        X::Math::Linalg::InvalidArgument, 'eigh propagates non-zero backend info as InvalidArgument';
+    throws-like { my $*LINALG-BACKEND = FailingBackend.new; qr([[1 + 1i, 0i], [0i, 1 + 0i]]) },
+        X::Math::Linalg::InvalidArgument, 'Complex qr propagates non-zero backend info';
+    throws-like { my $*LINALG-BACKEND = FailingBackend.new; svd([[1 + 1i, 0i], [0i, 1 + 0i]]) },
+        X::Math::Linalg::InvalidArgument, 'Complex svd propagates non-zero backend info';
+    throws-like { my $*LINALG-BACKEND = FailingBackend.new; eigh([[1 + 0i, 0i], [0i, 2 + 0i]]) },
+        X::Math::Linalg::InvalidArgument, 'Complex eigh propagates non-zero backend info';
+    throws-like { norm(MockVec.new(buf => CArray[num64].allocate(1), len => 0)) },
+        X::Math::Linalg::InvalidArgument, 'empty ContiguousVec1D rejected';
+    throws-like { det([[1e0, 2e0], 42]) },
+        X::Math::Linalg::InvalidArgument, 'fast ragged non-Positional row throws InvalidArgument';
+    my $lu-m = lu($M);
+    isa-ok solve($lu-m, $v), MockVec, 'LU.solve preserves ContiguousVec1D';
+    isa-ok solve($lu-m, $M), MockMat, 'LU.solve preserves ContiguousMat2D';
+    throws-like { solve([[1, 2, 3], [4, 5, 6]], [[1], [2]]) }, X::Math::Linalg::DimensionMismatch, 'exact 2D non-square solve throws DimensionMismatch';
+
+    # Non-Real Numeric compatibility: Complex & unordered Symbolic field elements
+    is dot([1 + 2i, 3], [4, 5 - 1i]), (19 - 11i), 'exact dot uses conjugate-linear Complex inner product';
+    is det([[1 + 1i, 2], [3, 4]]), (-2 + 4i), 'exact det supports Complex';
+
+    my $sx = MockSym.new(expr => 'x');
+    my $sy = MockSym.new(expr => 'y');
+    my $sz = MockSym.new(expr => 'z');
+    my $s0 = MockSym.new(expr => '0');
+    is dot([$sx, $sy], [MockSym.new(expr => '2'), MockSym.new(expr => '3')]).expr,
+        '((x*2)+(y*3))', 'exact dot works over symbolic Numeric elements';
+    is det([[$s0, $sx], [$sy, $sx]]).expr, '-(y*x)',
+        'exact det pivots on unordered symbolic field and uses alg-neg on odd swaps';
+    is det([[$s0, $s0, $sx], [$sy, $s0, $s0], [$s0, $sz, $s0]]).expr, '((y*z)*x)',
+        'exact det handles repeated row swaps on symbolic AlgebraicScalar';
+    is det([[$s0, $sx], [$s0, $sy]]), 0, 'exact det detects singular symbolic matrix';
+    my @sym-sol := solve([[$s0, $sx], [$sy, $s0]], [$sy, $sx]);
+    is @sym-sol[0].expr, '(x/y)', 'exact solve works over unordered symbolic field [0]';
+    my @sym-inv := inv([[$sx, $s0], [$s0, $sy]]);
+    is @sym-inv[0;0].expr, '(1/x)', 'exact inv coerces Int RHS via AlgebraicScalar (1/x)';
+    throws-like { solve([[$s0, $sx], [$s0, $sy]], [$sx, $sy]) }, X::Math::Linalg::Singular,
+        'exact solve throws Singular on rank-deficient symbolic system';
+};

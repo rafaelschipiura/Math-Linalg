@@ -1,0 +1,37 @@
+{
+  "authors": [
+    "Rafael Alisson Schipiura"
+  ],
+  "build-depends": [
+  ],
+  "depends": [
+  ],
+  "description": "Explicitly-typed, exact-first Raku Linear Algebra with Complex & BLAS/LAPACK (SIMD) kernels",
+  "license": "Artistic-2.0",
+  "name": "Math::Linalg",
+  "perl": "6.d",
+  "provides": {
+    "Math::Linalg": "lib/Math/Linalg.rakumod",
+    "Math::Linalg::Buffer": "lib/Math/Linalg/Buffer.rakumod",
+    "Math::Linalg::Decomp": "lib/Math/Linalg/Decomp.rakumod",
+    "Math::Linalg::Exact": "lib/Math/Linalg/Exact.rakumod",
+    "Math::Linalg::Exception": "lib/Math/Linalg/Exception.rakumod",
+    "Math::Linalg::Kernel": "lib/Math/Linalg/Kernel.rakumod",
+    "Math::Linalg::Types": "lib/Math/Linalg/Types.rakumod"
+  },
+  "resources": [
+  ],
+  "source-url": "https://github.com/rafaelschipiura/Math-Linalg.git",
+  "tags": [
+    "math",
+    "linalg",
+    "blas",
+    "lapack",
+    "matrix",
+    "vector",
+    "simd"
+  ],
+  "test-depends": [
+  ],
+  "version": "0.1.0"
+}

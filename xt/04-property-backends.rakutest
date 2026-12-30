@@ -1,0 +1,177 @@
+use v6.d;
+use Test;
+use NativeCall;
+use lib $*PROGRAM.parent.parent.add('t/lib');
+use Test::Linalg;
+use Math::Linalg;
+use Math::Linalg::Exception;
+use Math::Linalg::Kernel;
+
+plan 4;
+
+my IO::Path $pkg-root = $*PROGRAM.parent.parent.resolve;
+my IO::Path $t-dir    = $pkg-root.add('t').resolve;
+
+subtest 'Development host BLAS/LAPACK discovery & OpenBLAS default preference' => {
+    plan 12;
+    ok has-lapack(),   'liblapack discovered on development host';
+    ok has-openblas(), 'libopenblas discovered on development host';
+    ok has-refblas(),  'reference libblas discovered on development host';
+    temp %*ENV<RAKU_LINALG_BACKEND> = '';
+    is detect-backend().name, 'openblas-lapack',
+        'detect-backend() prefers openblas-lapack over reference blas-lapack';
+
+    {
+        temp %*ENV<RAKU_OPENBLAS_LIB> = 'libopenblas.so.0';
+        ok has-openblas(), 'explicit valid RAKU_OPENBLAS_LIB override succeeds';
+    }
+    {
+        temp %*ENV<RAKU_LINALG_BACKEND> = '';
+        temp %*ENV<RAKU_OPENBLAS_LIB>   = 'nonexistent-openblas.so';
+        is detect-backend().name, 'blas-lapack',
+            'detect-backend() falls back to blas-lapack when OpenBLAS unavailable';
+    }
+    {
+        temp %*ENV<RAKU_LINALG_BACKEND> = '';
+        temp %*ENV<RAKU_LAPACK_LIB>     = 'nonexistent-lapack.so';
+        is detect-backend().name, 'pure-raku',
+            'detect-backend() falls back to pure-raku when LAPACK unavailable';
+    }
+
+    throws-like {
+        temp %*ENV<RAKU_LINALG_BACKEND> = 'openblas-lapack';
+        temp %*ENV<RAKU_OPENBLAS_LIB>   = 'nonexistent-openblas.so';
+        detect-backend();
+    }, X::Math::Linalg::InvalidArgument, 'requesting unavailable openblas-lapack throws InvalidArgument';
+
+    throws-like {
+        temp %*ENV<RAKU_LINALG_BACKEND> = 'blas-lapack';
+        temp %*ENV<RAKU_BLAS_LIB>       = 'nonexistent-blas.so';
+        detect-backend();
+    }, X::Math::Linalg::InvalidArgument, 'requesting unavailable blas-lapack throws InvalidArgument';
+
+    throws-like {
+        temp %*ENV<RAKU_LINALG_BACKEND> = 'bogus';
+        detect-backend();
+    }, X::Math::Linalg::InvalidArgument, 'unknown RAKU_LINALG_BACKEND throws InvalidArgument';
+
+    my $ca1 = CArray[num64].new(1e0);
+    my $ob-b = OpenBlasLapackBackend.new;
+    throws-like { $ob-b.dot($ca1, $ca1, -1) }, X::Math::Linalg::InvalidArgument,
+        'negative BLAS dimension throws InvalidArgument';
+    throws-like { $ob-b.dot($ca1, $ca1, 0x8000_0000) }, X::Math::Linalg::InvalidArgument,
+        '>int32 LP64 BLAS dimension throws InvalidArgument';
+};
+
+subtest 'Run full t/ suite under each backend via RAKU_LINALG_BACKEND' => {
+    my @t-files = $t-dir.dir.grep({ .f && .extension eq 'rakutest' }).sort;
+    my @backend-names = <openblas-lapack blas-lapack pure-raku>;
+    plan @backend-names.elems * @t-files.elems;
+
+    for @backend-names -> $bname {
+        for @t-files -> $tf {
+            my %env = %*ENV;
+            %env<RAKU_LINALG_BACKEND> = $bname;
+            my $proc = run $*EXECUTABLE, "-I{$pkg-root}", $tf.Str, :%env, :out, :err;
+            is $proc.exitcode, 0, "$bname passes t/{$tf.basename}"
+                or diag $proc.err.slurp(:close);
+        }
+    }
+};
+
+subtest 'Ill-conditioned 5x5 Hilbert QR & SVD conditioning across all 3 backends' => {
+    plan 18;
+    my num64 @H[5;5];
+    my @I5 := eye(5, :fast);
+    for ^5 -> $i {
+        for ^5 -> $j {
+            @H[$i;$j] = 1e0 / ($i + $j + 1);
+        }
+    }
+
+    for all-backends() -> $backend {
+        my $*LINALG-BACKEND = $backend;
+        my $bname = $backend.name;
+
+        my (@QH, @RH) := qr(@H);
+        approx-mat(matmul(@QH, @RH), @H, 1e-12, "$bname 5x5 Hilbert QR: Q * R == H");
+        approx-mat(matmul(transpose(@QH), @QH), @I5, 1e-12, "$bname 5x5 Hilbert QR: Q^T * Q == I (Householder)");
+
+        my (@UH, @SH, @VtH) := svd(@H);
+        my num64 @SHd[5;5];
+        for ^5 -> $i { @SHd[$i;$i] = @SH[$i] }
+        approx-mat(matmul(matmul(@UH, @SHd), @VtH), @H, 1e-10, "$bname 5x5 Hilbert SVD: U * S * Vt == H");
+    }
+};
+
+my uint64 $seed = 20261230;
+sub next-rand(--> Num:D) {
+    $seed = ($seed * 6364136223846793005 + 1442695040888963407) +& 0xffff_ffff_ffff_ffff;
+    (($seed +> 11).Num / (1 +< 53).Num) * 2e0 - 1e0
+}
+
+sub rand-mat(Int:D $r, Int:D $c) {
+    my num64 @M[$r;$c];
+    for ^$r -> $i { for ^$c -> $j { @M[$i;$j] = next-rand() } }
+    @M
+}
+
+sub rand-vec(Int:D $n) {
+    my num64 @v[$n];
+    for ^$n -> $i { @v[$i] = next-rand() }
+    @v
+}
+
+subtest 'Property-based cross-backend equivalence & Exact-vs-Fast consistency' => {
+    plan 15;
+    my ($ob, $rb, $pr) = all-backends();
+
+    my @x := rand-vec(7);
+    my @y := rand-vec(7);
+    my @A := rand-mat(5, 4);
+    my @B := rand-mat(4, 6);
+
+    my @AtA := matmul(transpose(@A), @A);
+    my num64 @SPD[4;4];
+    for ^4 -> $i {
+        for ^4 -> $j {
+            @SPD[$i;$j] = @AtA[$i;$j] + ($i == $j ?? 2e0 !! 0e0);
+        }
+    }
+    my @rhs := rand-vec(4);
+
+    is-approx (do { my $*LINALG-BACKEND = $ob; dot(@x, @y) }),
+              (do { my $*LINALG-BACKEND = $pr; dot(@x, @y) }), 1e-12, 'dot: openblas == pure-raku';
+    is-approx (do { my $*LINALG-BACKEND = $rb; dot(@x, @y) }),
+              (do { my $*LINALG-BACKEND = $pr; dot(@x, @y) }), 1e-12, 'dot: refblas == pure-raku';
+
+    approx-mat((do { my $*LINALG-BACKEND = $ob; matmul(@A, @B) }),
+               (do { my $*LINALG-BACKEND = $pr; matmul(@A, @B) }), 1e-12, 'matmul: openblas == pure-raku');
+
+    approx-vec((do { my $*LINALG-BACKEND = $ob; solve(@SPD, @rhs) }),
+               (do { my $*LINALG-BACKEND = $pr; solve(@SPD, @rhs) }), 1e-11, 'solve: openblas == pure-raku');
+
+    approx-mat((do { my $*LINALG-BACKEND = $ob; cholesky(@SPD) }),
+               (do { my $*LINALG-BACKEND = $pr; cholesky(@SPD) }), 1e-11, 'cholesky: openblas == pure-raku');
+
+    my ($, @s-ob, $) := do { my $*LINALG-BACKEND = $ob; svd(@A) };
+    my ($, @s-pr, $) := do { my $*LINALG-BACKEND = $pr; svd(@A) };
+    approx-vec(@s-ob, @s-pr, 1e-10, 'svd singular values: openblas == pure-raku');
+
+    for 1..5 -> $trial {
+        my @Ar = (^4).map(-> $i {
+            [(^4).map(-> $j {
+                $i == $j ?? (10 + $i) !! (($i + $j + $trial) % 5 - 2) / 3
+            })]
+        });
+        my @br = (^4).map(-> $i { ($i * 2 - $trial) / 5 }).List;
+
+        my @x-exact := solve(@Ar, @br);
+        my @x-fast  := solve(@Ar, @br, :fast);
+        my @check   := matvec(@Ar, @x-exact);
+
+        my Bool $exact-zero = [&&] (^4).map({ @check[$_] == @br[$_] });
+        my Bool $matches    = [&&] (^4).map({ abs(@x-exact[$_].Num - @x-fast[$_]) < 1e-12 });
+        ok ($exact-zero && $matches), "trial $trial: exact Rat residual == 0 and matches :fast";
+    }
+};
